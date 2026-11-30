@@ -1,0 +1,2343 @@
+#!/usr/bin/env python3
+"""nano-sync — keep the Echo Nano's SD card in sync with the NAS music library.
+
+  * Lossless files (FLAC, WAV, AIFF, ALAC, APE, WavPack) -> MP3 V0
+  * MP3 / AAC files are copied without re-encoding; Ogg / Opus as they are
+  * Tags are kept; all cover art is left off (the player can't show it)
+  * Card copies are named by title only: "Haircut.mp3" (artist and album are
+    the folders; the track number stays in the tags)
+  * Albums are written to the card one at a time, in track order, because the
+    player's file browser lists files in the order they were copied
+  * Tracks already on the card and up to date are skipped, so each run only
+    handles new or changed music; an album with any change is rewritten whole
+  * Your Jellyfin playlists are copied to the card as M3U files (optional;
+    needs player firmware 2.0.0 or later)
+  * Anything in the skip list is left off the card (and removed if it's there)
+  * Tracks deleted from the NAS are removed from the card
+  * The NAS is only ever read, never written to
+
+Usage:
+  nano-sync            menu, then a live dashboard while syncing
+  nano-sync --dry-run  show what would happen, change nothing
+  nano-sync --rebuild  rewrite every album on the card (fixes track order)
+  nano-sync --auto     sync straight away, then unmount the player (used by
+                       nano-sync-watch when the player is plugged in)
+
+Settings can be overridden with environment variables:
+  SRC, DEST, SKIP_FILE, JOBS, STAGE, SMB_SHARE, SMB_USER
+Needs Python 3 and ffmpeg (and cifs-utils for the NAS connection).
+"""
+
+import collections
+import concurrent.futures as cf
+import curses
+import datetime
+import fcntl
+import fnmatch
+import getpass
+import json
+import locale
+import os
+import re
+import resource
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import types
+import urllib.error
+import urllib.parse
+import urllib.request
+
+CONFIG_DIR = os.path.expanduser("~/.config/nano-sync")
+SRC = os.environ.get("SRC", "/mnt/music")
+DEST = os.environ.get("DEST", os.path.join("/run/media", os.environ.get("USER", ""), "Nano"))
+SKIP_FILE = os.environ.get("SKIP_FILE", os.path.join(CONFIG_DIR, "skip.txt"))
+JELLYFIN_FILE = os.environ.get("JELLYFIN_FILE", os.path.join(CONFIG_DIR, "jellyfin.json"))
+SMB_SHARE = os.environ.get("SMB_SHARE", "//NAS/Music")   # smb://USER@NAS/Music
+SMB_USER = os.environ.get("SMB_USER", os.environ.get("USER", ""))
+SMB_CREDS_SYSTEM = "/etc/nano-sync/smb-credentials"
+NAS_IDLE_SECONDS = 30   # the NAS share disconnects after this long unused
+JELLYFIN_DEFAULT_URL = "http://NAS:8096"
+JELLYFIN_DEFAULT_USER = ""
+# Playlists go in their own folder at the top of the card. "!" is the lowest
+# character allowed in a name on the card, so it sorts above everything else
+# by any rule (raw character order or alphabetical).
+PLAYLIST_DIR = "!Playlists"
+OLD_PLAYLIST_DIRS = ("_Playlists",)   # used by earlier versions; cleared away
+STAGE = os.environ.get("STAGE", os.path.expanduser("~/.cache/nano-sync/stage"))
+JOBS = int(os.environ.get("JOBS", os.cpu_count() or 4))
+AHEAD = JOBS * 3     # tracks allowed to be converted ahead of the card writer
+TRACK_LIMIT = 8192   # Echo Nano's maximum number of tracks
+
+NCPU = os.cpu_count() or 1
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+LOSSLESS = {".flac", ".wav", ".aif", ".aiff", ".ape", ".wv"}
+COPY_AS_IS = {".aac", ".ogg", ".opus"}
+CARD_AUDIO = {".mp3", ".m4a", ".aac", ".ogg", ".opus"}  # what the script may remove from the card
+IMAGE_EXT = {".jpg", ".jpeg", ".png"}
+IMAGE_NAMES = {"cover", "folder", "front"}
+SYSTEM_DIRS = {"System Volume Information"}
+BAD_CHARS = re.compile(r'[:?"*<>|\\]')  # not allowed on exFAT
+
+SKIP_TEMPLATE = """\
+# nano-sync skip list — one pattern per line, matched against the path
+# inside the Music share. * matches anything (including /).
+# Lines starting with # are ignored.
+#
+# Square brackets are pattern characters, so use * in their place
+# (or wrap them as [[] and []]).
+#
+# Examples:
+#   Pink Floyd/The Dark Side of the Moon (2011 Remaster)/*
+#   Radiohead/*/Creep (Live*).flac
+"""
+
+Job = collections.namedtuple("Job", "action src dst rel artist")
+
+# Set when the terminal window is closed (or the process is told to stop), so
+# the sync can be stopped cleanly and nothing more is written to the terminal.
+HANGUP = threading.Event()
+
+
+def die(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def require_mount(path, hint):
+    # Refuse to run unless both are real mounts, so an unmounted share can
+    # never be mistaken for an empty library and wipe the card.
+    if not os.path.ismount(path):
+        die(f"{path} isn't mounted — {hint}")
+
+
+PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "nano-sync.pid")
+_lock_handle = None
+
+
+def take_lock():
+    """Allow one nano-sync at a time. Records our PID for nano-sync-watch."""
+    global _lock_handle
+    fh = open(PID_FILE, "a+")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return False
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    _lock_handle = fh
+    return True
+
+
+class SyncError(Exception):
+    """A problem that stops a sync before it starts, shown to the user."""
+
+
+UI_ACTIVE = threading.Event()   # set while the full-screen app owns the terminal
+
+
+def say(*args, **kwargs):
+    """print(), but quietly does nothing once the terminal has gone away, or
+    while the full-screen app is drawing."""
+    if HANGUP.is_set() or UI_ACTIVE.is_set():
+        return
+    try:
+        print(*args, **kwargs)
+    except OSError:
+        HANGUP.set()
+
+
+# ------------------------------------------------------------------ formatting
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} B" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+
+
+def fmt_time(s):
+    s = int(s)
+    if s >= 3600:
+        return f"{s // 3600}h {s % 3600 // 60:02d}m"
+    if s >= 60:
+        return f"{s // 60}m {s % 60:02d}s"
+    return f"{s}s"
+
+
+def natural_key(s):
+    """Sort '2 - x' before '10 - x'."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
+
+
+# ------------------------------------------------------------------ planning
+
+def load_skip_list():
+    if not os.path.exists(SKIP_FILE):
+        os.makedirs(os.path.dirname(SKIP_FILE), exist_ok=True)
+        with open(SKIP_FILE, "w") as f:
+            f.write(SKIP_TEMPLATE)
+        say(f"Created an empty skip list at {SKIP_FILE}")
+    patterns = []
+    with open(SKIP_FILE) as f:
+        for line in f:
+            line = line.rstrip("\r\n")
+            if line.strip() and not line.startswith("#"):
+                patterns.append(line)
+    return patterns
+
+
+TRACK_NAME = re.compile(r"^.+? - (\d{1,4}) - (.+)$")
+NUMBERED = re.compile(r"^(\d{1,4}) - (.+)$")
+
+
+def numbered_name(rel):
+    """'Artist/Album/Artist - Album - 07 - Title.mp3' -> 'Artist/Album/07 - Title.mp3'.
+
+    Only files that start with their artist folder's name are changed.
+    """
+    if "/" not in rel:
+        return rel
+    folder, name = rel.rsplit("/", 1)
+    artist = rel.split("/", 1)[0]
+    prefix = artist + " - "
+    if not name.lower().startswith(prefix.lower()):
+        return rel
+    m = TRACK_NAME.match(name[len(prefix):])
+    return f"{folder}/{m.group(1)} - {m.group(2)}" if m else rel
+
+
+def title_name(rel):
+    """'Artist/Album/07 - Title.mp3' (or the long form) -> 'Artist/Album/Title.mp3'.
+
+    The player's file browser shows file names, so the card copy is named by
+    title alone. Album order comes from the order tracks are written, and the
+    track number stays in the tags for the library view.
+    """
+    rel = numbered_name(rel)
+    if "/" not in rel:
+        folder, name = "", rel
+    else:
+        folder, name = rel.rsplit("/", 1)
+    m = NUMBERED.match(name)
+    if not m:
+        return rel
+    return f"{folder}/{m.group(2)}" if folder else m.group(2)
+
+
+def sanitize(rel):
+    parts = []
+    for part in rel.split("/"):
+        part = BAD_CHARS.sub("_", part).rstrip(". ")
+        parts.append(part or "_")
+    return "/".join(parts)
+
+
+def audio_codec(path):
+    r = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0",
+         "-show_entries", "stream=codec_name", "-of", "csv=p=0", path],
+        capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def _walk_error(err):
+    # A folder that can't be read (e.g. a network blip) must stop the run;
+    # otherwise its tracks would look deleted and be removed from the card.
+    raise err
+
+
+def plan(skip, rebuild=False, progress=None):
+    """Work out what the card should hold. progress(n) is called as tracks are
+    found (otherwise a count is printed when on a terminal).
+
+    Returns (expected card paths, jobs to do, renames, stats, warnings,
+    {library path: card path}).
+    """
+    expected, expected_lower, candidates, warnings = set(), set(), [], []
+    card_for = {}
+    stats = collections.Counter()
+    tty = progress is None and sys.stdout.isatty() and not HANGUP.is_set()
+    for root, dirs, files in os.walk(SRC, onerror=_walk_error):
+        dirs[:] = sorted((d for d in dirs if not d.startswith(".")), key=natural_key)
+
+        # First collect this folder's tracks, in track order...
+        entries = []
+        for name in sorted(files, key=natural_key):
+            if name.startswith("."):
+                continue
+            src = os.path.join(root, name)
+            rel = os.path.relpath(src, SRC)
+            if any(fnmatch.fnmatchcase(rel, p) for p in skip):
+                stats["skipped"] += 1
+                continue
+            base, ext = os.path.splitext(rel)
+            ext = ext.lower()
+            if ext in LOSSLESS:
+                action, out = "convert", base + ".mp3"
+            elif ext == ".m4a":
+                if audio_codec(src) == "alac":
+                    action, out = "convert", base + ".mp3"
+                else:
+                    action, out = "strip-m4a", rel
+            elif ext == ".mp3":
+                action, out = "strip-mp3", rel
+            elif ext in COPY_AS_IS:
+                action, out = "copy", rel
+            else:
+                continue  # images, lyrics, cue sheets, logs etc. stay off the card
+            entries.append((src, rel, action, out))
+
+        # ...then name them by title. If two tracks in one album share a title
+        # (exFAT ignores case), those two keep their track numbers.
+        titles = [sanitize(title_name(out)) for *_, out in entries]
+        clashes = collections.Counter(t.lower() for t in titles)
+        for (src, rel, action, out), title in zip(entries, titles):
+            card = title if clashes[title.lower()] == 1 else sanitize(numbered_name(out))
+            if card.lower() in expected_lower:
+                warnings.append(f"'{rel}' would overwrite '{card}', skipped")
+                continue
+            expected.add(card)
+            expected_lower.add(card.lower())
+            card_for[rel] = card
+            stats["tracks"] += 1
+            if stats["tracks"] % 50 == 0:
+                if progress:
+                    progress(stats["tracks"])
+                elif tty:
+                    print(f"\rScanning {SRC} … {stats['tracks']} tracks", end="", flush=True)
+
+            dst = os.path.join(DEST, card)
+            artist = card.split("/", 1)[0] if "/" in card else "(loose files)"
+            job = Job(action, src, dst, card, artist)
+            needs, rename = True, None
+            if not rebuild:
+                try:
+                    needs = os.path.getmtime(src) > os.path.getmtime(dst)
+                except FileNotFoundError:
+                    # Already on the card under a name an earlier version used?
+                    # Rename it rather than converting it all over again.
+                    for old_rel in dict.fromkeys((sanitize(out), sanitize(numbered_name(out)))):
+                        old = os.path.join(DEST, old_rel)
+                        if old_rel != card and os.path.exists(old) \
+                                and os.path.getmtime(src) <= os.path.getmtime(old):
+                            needs, rename = False, (old, dst)
+                            break
+            candidates.append((job, needs, rename))
+    if tty:
+        print("\r\033[K", end="")
+
+    # An album with any new or changed track is rewritten whole, so it stays
+    # in track order in the player's file browser.
+    redo = {os.path.dirname(j.dst) for j, needs, _ in candidates if needs}
+    todo, renames = [], []
+    for job, needs, rename in candidates:
+        if needs or os.path.dirname(job.dst) in redo:
+            todo.append(job)
+        else:
+            stats["uptodate"] += 1
+            if rename:
+                renames.append(rename)
+    stats["albums"] = len(redo)
+    return expected, todo, renames, stats, warnings, card_for
+
+
+# ------------------------------------------------------------------ Jellyfin playlists
+
+def load_jellyfin():
+    try:
+        with open(JELLYFIN_FILE) as f:
+            cfg = json.load(f)
+        if cfg.get("enabled") is False:
+            return None   # turned off in the app
+        return cfg if cfg.get("url") and cfg.get("api_key") and cfg.get("user") else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_jellyfin(cfg):
+    os.makedirs(os.path.dirname(JELLYFIN_FILE), exist_ok=True)
+    fd = os.open(JELLYFIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    os.chmod(JELLYFIN_FILE, 0o600)  # holds the API key: readable only by you
+
+
+def jf_get(cfg, path, **params):
+    url = cfg["url"].rstrip("/") + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={
+        "Authorization": f'MediaBrowser Client="nano-sync", Device="nano-sync", '
+                         f'DeviceId="nano-sync", Version="1", Token="{cfg["api_key"]}"',
+        "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def fetch_playlists(cfg):
+    """[(playlist name, [(server path, title, artist, seconds), ...]), ...]"""
+    try:
+        users = jf_get(cfg, "/Users")
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            raise RuntimeError("Jellyfin rejected the API key") from None
+        raise
+    user = next((u for u in users if u.get("Name", "").lower() == cfg["user"].lower()), None)
+    if not user:
+        names = ", ".join(u.get("Name", "?") for u in users)
+        raise RuntimeError(f"no Jellyfin user called '{cfg['user']}' (found: {names})")
+    uid = user["Id"]
+    query = dict(IncludeItemTypes="Playlist", Recursive="true")
+    try:
+        found = jf_get(cfg, "/Items", userId=uid, **query)
+    except urllib.error.HTTPError:
+        found = jf_get(cfg, f"/Users/{uid}/Items", **query)  # older Jellyfin
+    playlists = []
+    for pl in sorted(found.get("Items", []), key=lambda p: natural_key(p.get("Name", ""))):
+        items = jf_get(cfg, f"/Playlists/{pl['Id']}/Items", userId=uid,
+                       Fields="Path").get("Items", [])
+        tracks = []
+        for it in items:
+            if not it.get("Path"):
+                continue
+            artist = it.get("AlbumArtist") or next(iter(it.get("Artists") or []), "")
+            secs = int(it.get("RunTimeTicks") or 0) // 10_000_000
+            tracks.append((it["Path"], it.get("Name", ""), artist, secs))
+        playlists.append((pl.get("Name", "Playlist"), tracks))
+    return playlists
+
+
+def map_to_card(server_path, card_for):
+    """Match a path as Jellyfin sees it (e.g. /media/music/Artist/Album/x.flac)
+    to the card copy, whatever folder Jellyfin's library is mounted at."""
+    parts = server_path.replace("\\", "/").split("/")
+    for i in range(len(parts)):
+        card = card_for.get("/".join(parts[i:]))
+        if card:
+            return card
+    return None
+
+
+def playlist_title(name, user):
+    """Drop the "<user>'s Mix · " Jellyfin puts at the start of mix playlists,
+    and any separator (· • - – — : |) left at the front of a name."""
+    prefix = re.compile(rf"^\s*{re.escape(user)}['’]s\s+mix\b", re.IGNORECASE)
+    name = prefix.sub("", name)
+    name = re.sub(r"^[\s·•∙‧⋅\-–—:|]+", "", name)
+    return name.strip() or "Mix"
+
+
+def build_playlists(playlists, card_for, user=""):
+    """{file name: [(card path, title, artist, seconds)]}, plus how many entries
+    couldn't be matched (on the skip list, or not in the Music share)."""
+    out, taken, missing = {}, set(), 0
+    for name, tracks in playlists:
+        entries = []
+        for path, title, artist, secs in tracks:
+            card = map_to_card(path, card_for)
+            if card:
+                entries.append((card, title, artist, secs))
+            else:
+                missing += 1
+        base = sanitize(playlist_title(name, user).replace("/", "_"))
+        fname, n = base + ".m3u", 2
+        while fname.lower() in taken:   # two playlists left with the same name
+            fname, n = f"{base} ({n}).m3u", n + 1
+        taken.add(fname.lower())
+        out[fname] = entries
+    return out, missing
+
+
+def write_playlists(built):
+    """Write the playlists as M3U files in PLAYLIST_DIR on the card, and remove
+    ones that are no longer playlists in Jellyfin. Returns how many changed."""
+    folder = os.path.join(DEST, PLAYLIST_DIR)
+    os.makedirs(folder, exist_ok=True)
+    written = 0
+    for fname, entries in built.items():
+        lines = ["#EXTM3U"]
+        for card, title, artist, secs in entries:
+            if not os.path.exists(os.path.join(DEST, card)):
+                continue  # not on the card (yet), e.g. a failed or stopped track
+            label = f"{artist} - {title}" if artist else title
+            # Paths are relative to the playlist, which sits one folder down.
+            lines += [f"#EXTINF:{secs},{label}", "../" + card]
+        text = "\n".join(lines) + "\n"
+        path = os.path.join(folder, fname)
+        try:
+            with open(path, encoding="utf-8") as f:
+                if f.read() == text:
+                    continue  # unchanged
+        except OSError:
+            pass
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        written += 1
+    for name in os.listdir(folder):
+        if name.lower().endswith(".m3u") and name not in built:
+            os.remove(os.path.join(folder, name))
+    # Earlier versions put playlists at the top of the card, then in _Playlists.
+    for name in os.listdir(DEST):
+        if name.lower().endswith(".m3u") and os.path.isfile(os.path.join(DEST, name)):
+            os.remove(os.path.join(DEST, name))
+    for old in OLD_PLAYLIST_DIRS:
+        old_dir = os.path.join(DEST, old)
+        if old != PLAYLIST_DIR and os.path.isdir(old_dir):
+            for name in os.listdir(old_dir):
+                if name.lower().endswith(".m3u"):
+                    os.remove(os.path.join(old_dir, name))
+            try:
+                os.rmdir(old_dir)  # only if nothing else is in it
+            except OSError:
+                pass
+    return written
+
+
+def prepare_playlists(card_for, notes):
+    """Fetch the Jellyfin playlists, if set up. Returns the built playlists, or
+    None to leave the card's playlists as they are."""
+    cfg = load_jellyfin()
+    if not cfg:
+        return None
+    try:
+        built, missing = build_playlists(fetch_playlists(cfg), card_for, cfg["user"])
+    except (OSError, ValueError, RuntimeError, KeyError) as e:
+        notes.append(("warn", f"couldn't get Jellyfin playlists ({e}); playlists on the card left as they are"))
+        return None
+    count = sum(len(v) for v in built.values())
+    msg = f"{len(built)} Jellyfin playlist(s), {count:,} track(s)"
+    if missing:
+        msg += f" · {missing:,} skipped (skip list or not in the Music share)"
+    notes.append(("info", msg))
+    return built
+
+
+# ------------------------------------------------------------------ the player
+
+def find_card():
+    """Find the player's card among the computer's drives by its label (the
+    last part of DEST, "Nano"), whether it's in the player or a card reader.
+    The player's own internal storage ("ECHO NANO") is a different label and is
+    never touched. Returns (device, current mount point or None), or None."""
+    label = os.path.basename(DEST.rstrip("/"))
+    try:
+        out = subprocess.run(["lsblk", "-J", "-p", "-o", "NAME,LABEL,MOUNTPOINT"],
+                             capture_output=True, text=True, timeout=5).stdout
+        devices = json.loads(out).get("blockdevices", [])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    stack = list(devices)
+    while stack:
+        d = stack.pop()
+        stack.extend(d.get("children") or [])
+        if d.get("label") == label:
+            return d["name"], d.get("mountpoint")
+    return None
+
+
+EJECTED = set()   # cards ejected from the app; not mounted again until unplugged
+
+
+def eject_player(power_off=True):
+    """Safely unmount the player's card and (by default) power the device off,
+    the same way Dolphin's eject does. Returns (ok, message)."""
+    found = find_card()
+    if not found or not os.path.ismount(DEST):
+        return False, "The player isn't mounted."
+    dev = found[0]
+    os.sync()
+    try:
+        r = subprocess.run(["udisksctl", "unmount", "-b", dev, "--no-user-interaction"],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, f"Couldn't eject the player ({e})."
+    if r.returncode != 0:
+        msg = " ".join((r.stderr or r.stdout).split())
+        if "busy" in msg.lower():
+            return False, "Couldn't eject: something is still using the player (a Dolphin window, say)."
+        return False, f"Couldn't eject the player ({msg[:160] or 'unknown error'})."
+    EJECTED.add(dev)
+    if not power_off:
+        return True, "Unmounted. It's safe to unplug the player."
+    try:
+        disk = subprocess.run(["lsblk", "-npo", "PKNAME", dev], capture_output=True,
+                              text=True, timeout=5).stdout.strip()
+        if disk:
+            subprocess.run(["udisksctl", "power-off", "-b", disk, "--no-user-interaction"],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass  # unmounted is what matters; powering off is a nicety
+    return True, "Ejected. It's safe to unplug the player."
+
+
+def ensure_card_mounted():
+    """If the player (or its card) is plugged in but not mounted, mount it the
+    same way Dolphin does (udisks, no admin password needed).
+    Returns (state, message): state is 'mounted', 'auto' (just mounted it),
+    'ejected' (ejected from the app, still plugged in), 'elsewhere', 'failed'
+    or 'absent'."""
+    if os.path.ismount(DEST):
+        return "mounted", None
+    found = find_card()
+    if not found:
+        EJECTED.clear()   # unplugged: mount it again next time it's plugged in
+        return "absent", None
+    dev, mountpoint = found
+    if dev in EJECTED and not mountpoint:
+        return "ejected", None
+    if mountpoint:
+        return "elsewhere", f"the player's card is mounted at {mountpoint}, not {DEST}"
+    if not shutil.which("udisksctl"):
+        return "failed", "can't mount the player: udisksctl isn't installed (sudo pacman -S udisks2)"
+    try:
+        r = subprocess.run(["udisksctl", "mount", "-b", dev, "--no-user-interaction"],
+                           capture_output=True, text=True, timeout=60)
+    except subprocess.SubprocessError as e:
+        return "failed", f"couldn't mount the player ({e})"
+    if r.returncode == 0 and os.path.ismount(DEST):
+        return "auto", f"Mounted the player's card ({dev})"
+    msg = " ".join((r.stderr or r.stdout).split())[:200]
+    return "failed", f"couldn't mount the player ({msg or 'unknown error'})"
+
+
+# ------------------------------------------------------------------ NAS connection
+
+def nas_units():
+    """('mnt-music.mount', 'mnt-music.automount') for SRC."""
+    try:
+        name = subprocess.run(["systemd-escape", "-p", "--suffix=mount", SRC],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        name = SRC.strip("/").replace("-", "\\x2d").replace("/", "-") + ".mount"
+    return name, name[:-len(".mount")] + ".automount"
+
+
+def nas_state():
+    """'connected', 'idle' (set up, disconnected until needed), 'manual'
+    (mounted by hand) or 'none' (not set up)."""
+    _, automount = nas_units()
+    connected = False
+    try:
+        with open("/proc/mounts") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) > 2 and fields[1] == SRC and fields[2] in ("cifs", "smb3"):
+                    connected = True
+    except OSError:
+        pass
+    if os.path.exists(f"/etc/systemd/system/{automount}"):
+        return "connected" if connected else "idle"
+    return "manual" if connected else "none"
+
+
+def cifs_installed():
+    return bool(shutil.which("mount.cifs") or os.path.exists("/usr/bin/mount.cifs"))
+
+
+def install_nas(password):
+    """One-time setup: a systemd automount that connects the share read-only
+    when nano-sync reads it, and disconnects it after NAS_IDLE_SECONDS unused —
+    however nano-sync was closed, even if it crashed.
+
+    Runs sudo, so it needs the terminal (the app steps aside while it runs).
+    Returns True if the setup was installed."""
+    mount, automount = nas_units()
+    tmp = tempfile.mkdtemp(prefix="nano-sync-", dir=os.environ.get("XDG_RUNTIME_DIR") or None)
+    try:
+        creds = os.path.join(tmp, "smb-credentials")
+        fd = os.open(creds, os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"username={SMB_USER}\npassword={password}\n")
+        with open(os.path.join(tmp, mount), "w") as f:
+            f.write(f"""[Unit]
+Description=NAS music share for nano-sync ({SMB_SHARE})
+Wants=network-online.target
+After=network-online.target
+
+[Mount]
+What={SMB_SHARE}
+Where={SRC}
+Type=cifs
+Options=ro,credentials={SMB_CREDS_SYSTEM},uid={os.getuid()},gid={os.getgid()},iocharset=utf8,_netdev
+TimeoutSec=20
+""")
+        with open(os.path.join(tmp, automount), "w") as f:
+            f.write(f"""[Unit]
+Description=Connect the NAS music share when it's used (nano-sync)
+
+[Automount]
+Where={SRC}
+TimeoutIdleSec={NAS_IDLE_SECONDS}
+
+[Install]
+WantedBy=multi-user.target
+""")
+        q = shlex.quote
+        script = " && ".join([
+            f"(umount -q {q(SRC)} 2>/dev/null; true)",
+            f"install -d -m 700 {q(os.path.dirname(SMB_CREDS_SYSTEM))}",
+            f"install -m 600 {q(creds)} {q(SMB_CREDS_SYSTEM)}",
+            f"install -m 644 {q(os.path.join(tmp, mount))} {q(os.path.join(tmp, automount))} /etc/systemd/system/",
+            "systemctl daemon-reload",
+            f"systemctl enable {q(automount)}",
+            f"systemctl restart {q(automount)}",
+        ])
+        print("\nSetting up the NAS connection. This needs admin rights, so sudo may")
+        print("ask for your computer's password.\n")
+        return subprocess.run(["sudo", "sh", "-c", script]).returncode == 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def probe_nas(timeout=30):
+    """Try to read the share. Returns the number of folders in it, or None."""
+    result = {}
+
+    def probe():
+        try:
+            result["n"] = len(os.listdir(SRC))
+        except OSError:
+            pass
+    t = threading.Thread(target=probe, daemon=True)
+    t.start()
+    t.join(timeout)
+    return result.get("n")
+
+
+def stale_files(expected):
+    stale = []
+    for root, dirs, files in os.walk(DEST):
+        dirs[:] = [d for d in dirs if d not in SYSTEM_DIRS]
+        for name in files:
+            rel = os.path.relpath(os.path.join(root, name), DEST)
+            stem, ext = os.path.splitext(name)
+            ext = ext.lower()
+            ours = (ext in CARD_AUDIO
+                    or (ext in IMAGE_EXT and stem.lower() in IMAGE_NAMES)
+                    or name.startswith(".part-"))
+            if ours and rel not in expected:
+                stale.append(rel)
+    return sorted(stale)
+
+
+def remove_empty_dirs():
+    for root, dirs, files in os.walk(DEST, topdown=False):
+        if root == DEST or any(s in root for s in SYSTEM_DIRS):
+            continue
+        try:
+            os.rmdir(root)  # only succeeds if empty
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------------ system stats
+
+class Rate:
+    """Rate of change of a counter, averaged over the last few seconds."""
+
+    def __init__(self, window=3.0):
+        self.window, self.samples = window, collections.deque()
+
+    def add(self, value):
+        now = time.monotonic()
+        self.samples.append((now, value))
+        while len(self.samples) > 2 and now - self.samples[0][0] > self.window:
+            self.samples.popleft()
+
+    def per_second(self):
+        if len(self.samples) < 2:
+            return 0.0
+        (t0, v0), (t1, v1) = self.samples[0], self.samples[-1]
+        return max(0.0, (v1 - v0) / (t1 - t0)) if t1 > t0 else 0.0
+
+
+def card_block_device():
+    """The block device holding DEST, e.g. 'sdb1', or None."""
+    st = os.stat(DEST)
+    path = f"/sys/dev/block/{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    return os.path.basename(os.path.realpath(path)) if os.path.exists(path) else None
+
+
+def sectors_written(dev):
+    try:
+        with open(f"/sys/class/block/{dev}/stat") as f:
+            return int(f.read().split()[6]) * 512
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def pending_writes():
+    """Bytes in memory still waiting to be written to disk (Dirty + Writeback)."""
+    total = 0
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith(("Dirty:", "Writeback:")):
+                    total += int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return total
+
+
+# ------------------------------------------------------------------ the work
+
+class Cancelled(Exception):
+    pass
+
+
+class Runner:
+    """Converts tracks in parallel into a staging folder on the laptop, while a
+    single writer copies each finished album to the card in track order."""
+
+    def __init__(self, todo):
+        # The plan lists each album's tracks in track order (from the library's
+        # file names); keep that order, since card names no longer carry numbers.
+        groups = collections.OrderedDict()
+        for job in todo:
+            groups.setdefault(os.path.dirname(job.dst), []).append(job)
+        self.albums = list(groups.values())
+        self.total = len(todo)
+        self.lock = threading.Lock()
+        self.cv = threading.Condition(self.lock)
+        self.stop = threading.Event()
+        self.active = {}     # job id -> (job, start time), conversions in progress
+        self.procs = {}      # pid -> Popen, for CPU sampling and cancelling
+        self.results = {}    # job id -> ("ok", staged path) | ("fail", error)
+        self.outstanding = 0  # submitted but not yet written to the card
+        self.writing = None   # (job, n, album size) being written right now
+        self.done = 0
+        self.written = 0
+        self.bytes = 0
+        self.failed = []
+        self.events = collections.deque(maxlen=200)
+        artists = collections.Counter(j.artist for j in todo)
+        self.artist_left = artists
+        self.artists_total = len(artists)
+        self.artists_done = 0
+        self.started = None
+        self.executor = None
+        self.threads = []
+
+    # -- lifecycle
+
+    def start(self):
+        shutil.rmtree(STAGE, ignore_errors=True)
+        os.makedirs(STAGE, exist_ok=True)
+        self.started = time.monotonic()
+        self.executor = cf.ThreadPoolExecutor(max_workers=JOBS)
+        self.threads = [threading.Thread(target=self._dispatch, daemon=True),
+                        threading.Thread(target=self._write, daemon=True)]
+        for t in self.threads:
+            t.start()
+
+    def finished(self):
+        return self.started is not None and not self.threads[1].is_alive()
+
+    def cleanup(self):
+        """Always runs at the end, however the run ended: stops anything still
+        going (conversions included), waits for the file being written to the
+        card to finish, and deletes the staging folder."""
+        if self.started is not None and not self.finished():
+            self.cancel()
+        for t in self.threads:
+            t.join()
+        if self.executor:
+            self.executor.shutdown(wait=True, cancel_futures=True)
+        shutil.rmtree(STAGE, ignore_errors=True)
+
+    def cancel(self):
+        self.stop.set()
+        with self.cv:
+            self.cv.notify_all()
+        if self.executor:
+            self.executor.shutdown(wait=False, cancel_futures=True)
+        with self.lock:
+            procs = list(self.procs.values())
+        for p in procs:
+            try:
+                p.terminate()
+            except ProcessLookupError:
+                pass
+
+    # -- converting (many at once, into the staging folder)
+
+    def _dispatch(self):
+        jid = 0
+        for album in self.albums:
+            with self.cv:
+                self.cv.wait_for(lambda: self.stop.is_set() or self.outstanding == 0
+                                 or self.outstanding + len(album) <= AHEAD)
+                if self.stop.is_set():
+                    return
+                self.outstanding += len(album)
+            for job in album:
+                try:
+                    self.executor.submit(self._convert, jid, job)
+                except RuntimeError:  # executor shut down (cancelled)
+                    return
+                jid += 1
+
+    def _ffmpeg(self, args):
+        p = subprocess.Popen(
+            ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)  # so Ctrl+C reaches us, not ffmpeg
+        with self.lock:
+            self.procs[p.pid] = p
+        try:
+            _, err = p.communicate()
+        finally:
+            with self.lock:
+                self.procs.pop(p.pid, None)
+        if self.stop.is_set():
+            raise Cancelled
+        if p.returncode != 0:
+            msg = " ".join(err.split())[:300]
+            raise RuntimeError(msg or f"ffmpeg exited with code {p.returncode}")
+
+    def _convert(self, jid, job):
+        if self.stop.is_set():
+            return
+        with self.lock:
+            self.active[jid] = (job, time.monotonic())
+        staged = os.path.join(STAGE, f"{jid}{os.path.splitext(job.dst)[1]}")
+        try:
+            if job.action == "convert":
+                self._ffmpeg(["-i", job.src, "-map", "0:a:0", "-vn",
+                              "-c:a", "libmp3lame", "-q:a", "0",
+                              "-map_metadata", "0", "-id3v2_version", "3", "-f", "mp3", staged])
+            elif job.action == "strip-mp3":
+                self._ffmpeg(["-i", job.src, "-map", "0:a:0", "-vn", "-c:a", "copy",
+                              "-map_metadata", "0", "-id3v2_version", "3", "-f", "mp3", staged])
+            elif job.action == "strip-m4a":
+                self._ffmpeg(["-i", job.src, "-map", "0:a:0", "-vn", "-c:a", "copy",
+                              "-map_metadata", "0", "-movflags", "+faststart",
+                              "-f", "ipod", staged])
+            else:
+                shutil.copyfile(job.src, staged)
+            result = ("ok", staged)
+        except Cancelled:
+            self._discard(staged)
+            with self.lock:
+                self.active.pop(jid, None)
+            return
+        except Exception as e:  # noqa: BLE001 — report any failure, keep going
+            self._discard(staged)
+            result = ("fail", str(e) or e.__class__.__name__)
+        with self.cv:
+            self.active.pop(jid, None)
+            self.results[jid] = result
+            self.cv.notify_all()
+
+    # -- writing (one album at a time, in track order, onto the card)
+
+    def _write(self):
+        jid = 0
+        for album in self.albums:
+            ids = list(range(jid, jid + len(album)))
+            jid += len(album)
+            with self.cv:
+                self.cv.wait_for(lambda: self.stop.is_set()
+                                 or all(i in self.results for i in ids))
+                if self.stop.is_set():
+                    return
+            # Clear the album's old copies first, so its files are recreated
+            # in order and the file browser lists them by track number.
+            for job in album:
+                try:
+                    os.remove(job.dst)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+            for n, (i, job) in enumerate(zip(ids, album), 1):
+                if self.stop.is_set():
+                    return
+                with self.lock:
+                    self.writing = (job, n, len(album))
+                    status, value = self.results.pop(i)
+                error, size = None, 0
+                if status == "ok":
+                    folder = os.path.dirname(job.dst)
+                    tmp = os.path.join(folder, ".part-" + os.path.basename(job.dst))
+                    try:
+                        os.makedirs(folder, exist_ok=True)
+                        shutil.copyfile(value, tmp)
+                        os.replace(tmp, job.dst)
+                        size = os.path.getsize(job.dst)
+                    except OSError as e:
+                        self._discard(tmp)
+                        error = str(e)
+                    finally:
+                        self._discard(value)
+                else:
+                    error = value
+                with self.cv:
+                    self.done += 1
+                    self.outstanding -= 1
+                    if error:
+                        self.failed.append((job.rel, error))
+                        self.events.append(("fail", f"{job.rel} — {error}"))
+                    else:
+                        self.written += 1
+                        self.bytes += size
+                    self.artist_left[job.artist] -= 1
+                    if self.artist_left[job.artist] == 0:
+                        self.artists_done += 1
+                    self.cv.notify_all()
+        with self.lock:
+            self.writing = None
+
+    @staticmethod
+    def _discard(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    def cpu_seconds(self):
+        """Total CPU time used by the conversions so far (finished + running)."""
+        with self.lock:
+            pids = list(self.procs)
+        total = 0.0
+        for pid in pids:
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    fields = f.read().rsplit(")", 1)[1].split()
+                total += (int(fields[11]) + int(fields[12])) / CLK_TCK
+            except (OSError, IndexError, ValueError):
+                pass
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return total + ru.ru_utime + ru.ru_stime
+
+
+# ------------------------------------------------------------------ the sync, step by step
+
+LAST_SYNC_FILE = os.path.join(CONFIG_DIR, "last-sync.json")
+
+
+def prepare(mode, progress=None):
+    """Check everything's connected, scan the library and fetch playlists.
+    Raises SyncError with a plain explanation if something's missing."""
+    card_state, card_msg = ensure_card_mounted()
+    if not os.path.ismount(SRC):
+        raise SyncError("The NAS music share isn't connected. Set up the NAS connection first.")
+    if not os.path.ismount(DEST):
+        if card_state == "ejected":
+            raise SyncError("The player was ejected. Unplug it and plug it back in to sync again.")
+        raise SyncError(card_msg or "The player isn't connected. Plug it in (or insert its SD card).")
+    skip = load_skip_list()
+    try:
+        expected, todo, renames, stats, warnings, card_for = plan(skip, mode == "rebuild", progress)
+        # ("auto" is a normal sync that unmounts at the end)
+    except OSError as e:
+        raise SyncError(f"Couldn't read part of the library ({e}). Check the NAS connection and "
+                        "try again. Nothing on the player was changed.") from None
+    if not expected:
+        raise SyncError(f"Found no music in {SRC}, so nothing was changed.")
+
+    notes = [("warn", w) for w in warnings]
+    if card_state == "auto":
+        notes.append(("info", card_msg))
+    if stats["tracks"] > TRACK_LIMIT:
+        notes.append(("warn", f"{stats['tracks']:,} tracks is over the player's "
+                              f"{TRACK_LIMIT:,} limit; add more to the skip list"))
+    built = prepare_playlists(card_for, notes)
+    renamed_from = {old for old, _ in renames}
+    stale = [rel for rel in stale_files(expected) if os.path.join(DEST, rel) not in renamed_from]
+    return types.SimpleNamespace(mode=mode, todo=todo, renames=renames, stats=stats,
+                                 notes=notes, built=built, stale=stale,
+                                 renamed=0, removed=0, playlists=0)
+
+
+def apply_changes(p):
+    """Rename files to their new names and remove ones that no longer belong."""
+    for old, new in p.renames:
+        try:
+            os.replace(old, new)
+            p.renamed += 1
+        except OSError as e:
+            p.notes.append(("warn", f"couldn't rename {os.path.relpath(old, DEST)}: {e}"))
+    for rel in p.stale:
+        try:
+            os.remove(os.path.join(DEST, rel))
+            p.removed += 1
+        except OSError as e:
+            p.notes.append(("warn", f"couldn't remove {rel}: {e}"))
+    remove_empty_dirs()
+    if p.built:
+        # Create the playlists folder before any music is written: the player's
+        # file browser can list by copy time, so on a fresh card it comes first.
+        os.makedirs(os.path.join(DEST, PLAYLIST_DIR), exist_ok=True)
+    if p.removed:
+        p.notes.insert(0, ("info", f"Removed {p.removed:,} file(s) no longer in the library or on the skip list"))
+    if p.renamed:
+        p.notes.insert(0, ("info", f"Renamed {p.renamed:,} file(s) already on the player"))
+    p.notes.insert(0, ("info", f"{len(p.todo):,} track(s) in {p.stats['albums']:,} album(s) to write, "
+                               f"{p.stats['uptodate']:,} already on the player"))
+
+
+def finish(p):
+    """Runs once the tracks are on the card (or the run was stopped)."""
+    if p.built is not None and not HANGUP.is_set():
+        try:
+            p.playlists = write_playlists(p.built)
+        except OSError as e:
+            p.notes.append(("warn", f"couldn't write playlists: {e}"))
+    os.sync()
+
+
+def finish_auto(st):
+    """Auto mode: finish, then unmount the player if the sync completed."""
+    finish(st["p"])
+    if not st.get("was_stopped") and not HANGUP.is_set():
+        ok, msg = eject_player(power_off=False)
+        st["unmounted"] = (ok, msg)
+
+
+def save_last_sync(p, r=None, stopped=False):
+    info = {"time": time.time(), "mode": p.mode, "written": r.written if r else 0,
+            "total": r.total if r else 0, "failed": len(r.failed) if r else 0,
+            "removed": p.removed, "renamed": p.renamed, "stopped": stopped,
+            "tracks": p.stats["uptodate"] + (r.written if r else 0)}
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(LAST_SYNC_FILE, "w") as f:
+            json.dump(info, f)
+    except OSError:
+        pass
+
+
+def load_last_sync():
+    try:
+        with open(LAST_SYNC_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def when(ts):
+    t = datetime.datetime.fromtimestamp(ts)
+    today = datetime.date.today()
+    if t.date() == today:
+        return t.strftime("today %H:%M")
+    if t.date() == today - datetime.timedelta(days=1):
+        return t.strftime("yesterday %H:%M")
+    return t.strftime("%-d %b %H:%M")
+
+
+def last_sync_text(info):
+    if not info:
+        return "never"
+    if info.get("stopped"):
+        return (f"{when(info['time'])} · stopped early · {info.get('written', 0):,} of "
+                f"{info.get('total', 0):,} written")
+    parts = [when(info["time"])]
+    if info.get("written"):
+        parts.append(f"{info['written']:,} written")
+    if info.get("removed"):
+        parts.append(f"{info['removed']:,} removed")
+    if not info.get("written") and not info.get("removed"):
+        parts.append("nothing new")
+    parts.append(f"{info['failed']} failed" if info.get("failed") else "no failures")
+    return " · ".join(parts)
+
+
+# ------------------------------------------------------------------ drawing
+
+C_BORDER, C_TITLE, C_BAR, C_DIM, C_WARN, C_BAD, C_GOOD, C_ACCENT = range(1, 9)
+BLOCKS = " ▏▎▍▌▋▊▉█"
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+class Screen:
+    def __init__(self, scr):
+        self.scr = scr
+        self.h, self.w = scr.getmaxyx()
+
+    def put(self, y, x, text, attr=0, width=None):
+        if y < 0 or y >= self.h or x >= self.w or x < 0:
+            return
+        # curses can't write the very last cell of the screen
+        avail = self.w - x - (1 if y == self.h - 1 else 0)
+        room = avail if width is None else min(width, avail)
+        if room <= 0:
+            return
+        if len(text) > room:
+            text = text[:max(room - 1, 0)] + "…" if room > 1 else text[:room]
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass
+
+    def box(self, y, x, h, w, title="", attr=None):
+        b = curses.color_pair(C_BORDER) if attr is None else attr
+        self.put(y, x, "╭" + "─" * (w - 2) + "╮", b)
+        for r in range(1, h - 1):
+            self.put(y + r, x, "│", b)
+            self.put(y + r, x + w - 1, "│", b)
+        self.put(y + h - 1, x, "╰" + "─" * (w - 2) + "╯", b)
+        if title:
+            self.put(y, x + 2, f" {title} ", curses.color_pair(C_TITLE) | curses.A_BOLD)
+
+    def clear_rect(self, y, x, h, w):
+        for r in range(h):
+            self.put(y + r, x, " " * w)
+
+    def bar(self, y, x, width, frac, color=C_BAR):
+        if width <= 0:
+            return
+        frac = min(max(frac, 0.0), 1.0)
+        cells = frac * width
+        full = int(cells)
+        part = BLOCKS[int((cells - full) * 8)] if full < width else ""
+        self.put(y, x, "█" * full + part, curses.color_pair(color))
+        used = full + len(part)
+        self.put(y, x + used, "·" * (width - used), curses.color_pair(C_DIM))
+
+    def label(self, y, x, name, value, attr=0, width=None):
+        self.put(y, x, name, curses.color_pair(C_DIM))
+        self.put(y, x + len(name) + 1, value, attr,
+                 None if width is None else width - len(name) - 1)
+
+    def header(self, middle="", middle_attr=0):
+        bold = curses.A_BOLD
+        self.put(0, 1, "nano-sync", curses.color_pair(C_ACCENT) | bold)
+        self.put(0, 11, " NAS → Echo Nano", curses.color_pair(C_DIM))
+        if middle:
+            self.put(0, max((self.w - len(middle)) // 2, 28), middle, middle_attr | bold)
+        clock = time.strftime("%H:%M")
+        self.put(0, self.w - len(clock) - 1, clock, curses.color_pair(C_DIM))
+
+    def footer(self, keys, right="", right_attr=None):
+        """keys: [(key, label), ...] drawn as 'key label' pairs."""
+        x = 1
+        for key, label in keys:
+            self.put(self.h - 1, x, key, curses.color_pair(C_TITLE) | curses.A_BOLD)
+            x += len(key) + 1
+            self.put(self.h - 1, x, label, curses.color_pair(C_DIM))
+            x += len(label) + 3
+        if right:
+            self.put(self.h - 1, max(self.w - len(right) - 2, x), right,
+                     curses.color_pair(C_DIM) if right_attr is None else right_attr)
+
+
+def init_colors():
+    curses.start_color()
+    curses.use_default_colors()
+    for pair, fg in ((C_BORDER, curses.COLOR_BLUE), (C_TITLE, curses.COLOR_CYAN),
+                     (C_BAR, curses.COLOR_GREEN), (C_DIM, 8 if curses.COLORS > 8 else curses.COLOR_WHITE),
+                     (C_WARN, curses.COLOR_YELLOW), (C_BAD, curses.COLOR_RED),
+                     (C_GOOD, curses.COLOR_GREEN), (C_ACCENT, curses.COLOR_MAGENTA)):
+        curses.init_pair(pair, fg, -1)
+
+
+def too_small(s, w, h):
+    if s.w < w or s.h < h:
+        s.scr.erase()
+        s.put(0, 0, f"Make the window a bit bigger (at least {w}×{h}).")
+        s.scr.refresh()
+        return True
+    return False
+
+
+# ------------------------------------------------------------------ sync dashboard
+
+def draw_dashboard(scr, r, st):
+    s = Screen(scr)
+    scr.erase()
+    if too_small(s, 60, 22):
+        return
+    W, H = s.w, s.h
+    bold = curses.A_BOLD
+    with r.lock:
+        done, total = r.done, r.total
+        nbytes, failed = r.bytes, list(r.failed)
+        active = sorted(r.active.values(), key=lambda a: a[1])
+        artists_done, artists_total = r.artists_done, r.artists_total
+        writing = r.writing
+        staged = len(r.results)
+        events = list(r.events)
+    elapsed = (st.get("finished_at") or time.monotonic()) - r.started if r.started else 0
+    phase = st["phase"]
+    title = {"convert": ("Syncing", C_GOOD), "stopping": ("Stopping…", C_WARN),
+             "flush": ("Finishing…", C_WARN), "done": ("Finished ✓", C_GOOD),
+             "stopped": ("Stopped", C_WARN)}[phase]
+    s.header(title[0] if st["p"].mode != "rebuild" or phase != "convert" else "Rebuilding",
+             curses.color_pair(title[1]))
+
+    # progress
+    s.box(1, 0, 6, W, "progress")
+    frac = done / total if total else 1.0
+    pct = f"{frac * 100:5.1f}%"
+    s.bar(2, 2, W - len(pct) - 5, frac)
+    s.put(2, W - len(pct) - 2, pct, bold)
+    c2, c3 = W // 3, 2 * W // 3
+    s.label(3, 2, "Tracks ", f"{done:,} / {total:,}", bold)
+    s.label(3, c2, "Artists", f"{artists_done:,} / {artists_total:,}", bold)
+    s.label(3, c3, "Failed ", f"{len(failed):,}", curses.color_pair(C_BAD) | bold if failed else bold)
+    s.label(4, 2, "Elapsed", fmt_time(elapsed))
+    if phase == "convert":
+        eta = fmt_time(elapsed / done * (total - done)) if done else "working it out…"
+    else:
+        eta = "—"
+    s.label(4, c2, "ETA    ", eta, bold)
+    s.label(4, c3, "Written", human(nbytes))
+    s.label(5, 2, "On player", f"{st['p'].stats['uptodate']:,} up to date", width=c2 - 3)
+    s.label(5, c2, "Skip list", f"{st['p'].stats['skipped']:,} left off", width=c3 - c2 - 1)
+    s.label(5, c3, "Removed", f"{st['p'].removed:,}")
+
+    log_h, sys_h = 5, 5
+    sys_y = H - 1 - log_h - sys_h
+    now_y, now_h = 7, sys_y - 7
+    inner = W - 4
+
+    if phase in ("done", "stopped"):
+        s.box(now_y, 0, now_h, W, "summary")
+        p = st["p"]
+        unmounted = st.get("unmounted")
+        if phase == "done" and unmounted and unmounted[0]:
+            s.put(now_y + 1, 2, "Everything is on the player, and it's unmounted. Safe to unplug.",
+                  curses.color_pair(C_GOOD) | bold, inner)
+        elif phase == "done" and unmounted:
+            s.put(now_y + 1, 2, f"Everything is on the player. {unmounted[1]}",
+                  curses.color_pair(C_WARN) | bold, inner)
+        elif phase == "done":
+            s.put(now_y + 1, 2, "Everything is on the player.", curses.color_pair(C_GOOD) | bold)
+        else:
+            s.put(now_y + 1, 2, "Stopped. Finished albums are on the player; sync again to carry on.",
+                  curses.color_pair(C_WARN) | bold, inner)
+        y = now_y + 3
+        s.label(y, 2, "Synced    ", f"{r.written:,} of {r.total:,} track(s) · {human(nbytes)} "
+                                    f"in {fmt_time(elapsed)}")
+        y += 1
+        if p.built is not None:
+            s.label(y, 2, "Playlists ", f"{len(p.built)} on the player ({p.playlists} updated)")
+            y += 1
+        if p.renamed:
+            s.label(y, 2, "Renamed   ", f"{p.renamed:,} file(s)")
+            y += 1
+        if failed:
+            s.label(y, 2, "Failed    ", f"{len(failed)} track(s); sync again to retry",
+                    curses.color_pair(C_BAD))
+            y += 1
+            for rel, err in failed[:max(now_y + now_h - 2 - y, 0)]:
+                s.put(y, 4, f"✗ {rel}", curses.color_pair(C_BAD), inner - 2)
+                y += 1
+    elif phase == "flush":
+        s.box(now_y, 0, now_h, W, "finishing")
+        left = pending_writes()
+        st["flush_peak"] = max(st.get("flush_peak", 0), left)
+        peak = st["flush_peak"] or 1
+        s.put(now_y + 1, 2, "All tracks are done. Writing playlists and the last cached data", bold)
+        s.put(now_y + 2, 2, "to the player. Don't unplug it yet.", bold)
+        s.bar(now_y + 4, 2, inner - 16, 1 - left / peak)
+        s.put(now_y + 4, inner - 12, f"{human(left)} left", curses.color_pair(C_WARN))
+    else:
+        s.box(now_y, 0, now_h, W, "now")
+        if writing:
+            job, n, size = writing
+            album = os.path.dirname(job.rel).split("/", 1)
+            album = album[1] if len(album) > 1 else album[0]
+            s.label(now_y + 1, 2, "Artist ", job.artist, curses.color_pair(C_ACCENT) | bold, inner)
+            s.label(now_y + 2, 2, "Album  ", album, bold, inner)
+            s.label(now_y + 3, 2, "Writing", f"{os.path.basename(job.rel)}  ({n} of {size})", 0, inner)
+        else:
+            s.label(now_y + 1, 2, "Artist ", "—")
+            s.label(now_y + 2, 2, "Album  ", "—")
+            s.label(now_y + 3, 2, "Writing", "waiting for the first album to finish converting…",
+                    curses.color_pair(C_DIM), inner)
+        s.put(now_y + 5, 2, f"Converting ahead · {staged} ready to write", curses.color_pair(C_DIM))
+        rows = now_h - 7
+        for i, (job, _) in enumerate(active[:max(rows, 0)]):
+            tag = "→ MP3" if job.action == "convert" else "copy"
+            s.put(now_y + 6 + i, 2, "▸", curses.color_pair(C_BAR))
+            s.put(now_y + 6 + i, 4, job.rel, 0, inner - 10)
+            s.put(now_y + 6 + i, W - 9, f"{tag:>6}", curses.color_pair(C_DIM))
+        if len(active) > rows > 0:
+            s.put(now_y + now_h - 1, W - 16, f" +{len(active) - rows} more ", curses.color_pair(C_DIM))
+
+    # system
+    s.box(sys_y, 0, sys_h, W, "system")
+    label_w, bar_w = 10, max(10, W // 3)
+    text_x = 2 + label_w + bar_w + 2
+    cores = st["cpu"].per_second()
+    s.put(sys_y + 1, 2, "CPU", curses.color_pair(C_DIM))
+    s.bar(sys_y + 1, 2 + label_w, bar_w, cores / NCPU, C_WARN if cores / NCPU > 0.9 else C_BAR)
+    s.put(sys_y + 1, text_x, f"{cores / NCPU * 100:3.0f}%  {cores:.1f} of {NCPU} threads converting",
+          0, W - text_x - 1)
+    try:
+        card = shutil.disk_usage(DEST)
+        s.put(sys_y + 2, 2, "Player", curses.color_pair(C_DIM))
+        s.bar(sys_y + 2, 2 + label_w, bar_w, card.used / card.total,
+              C_BAD if card.free < 2e9 else C_BAR)
+        s.put(sys_y + 2, text_x, f"{human(card.used)} used · {human(card.free)} free", 0, W - text_x - 1)
+    except OSError:
+        pass
+    s.put(sys_y + 3, 2, "Writing", curses.color_pair(C_DIM))
+    io = f"{human(st['io'].per_second())}/s to the player" if st["dev"] else "speed not available"
+    s.put(sys_y + 3, 2 + label_w, f"{io} · {human(pending_writes())} waiting in memory", 0, W - label_w - 3)
+
+    # log
+    log_y = sys_y + sys_h
+    s.box(log_y, 0, log_h, W, "log")
+    lines = st["p"].notes + events
+    for i, (kind, msg) in enumerate(lines[-(log_h - 2):]):
+        color = {"fail": C_BAD, "warn": C_WARN}.get(kind, C_DIM)
+        prefix = {"fail": "✗ ", "warn": "! "}.get(kind, "· ")
+        s.put(log_y + 1 + i, 2, prefix + msg, curses.color_pair(color), W - 4)
+
+    if phase == "convert":
+        if st.get("confirm_quit"):
+            s.put(H - 1, 1, "Press q again to stop (finished albums are kept), any other key to carry on",
+                  curses.color_pair(C_WARN))
+        else:
+            s.footer([("q q", "stop safely")], f"{JOBS} parallel jobs")
+    elif phase in ("done", "stopped") and st.get("unmounted"):
+        s.footer([("Enter", "back to menu")], "unplug the player to close")
+    elif phase in ("done", "stopped"):
+        s.footer([("Enter", "back to menu"), ("e", "eject player")])
+    scr.refresh()
+
+
+def dashboard(scr, r, st):
+    """Run the sync with a live dashboard. Returns the key pressed at the end."""
+    scr.timeout(250)
+    r.start()
+    flush_thread = None
+    last_sample = 0.0
+    while True:
+        try:
+            if HANGUP.is_set():
+                r.cancel()
+                return None
+            now = time.monotonic()
+            if now - last_sample >= 0.5:
+                st["cpu"].add(r.cpu_seconds())
+                if st["dev"]:
+                    w = sectors_written(st["dev"])
+                    if w is not None:
+                        st["io"].add(w)
+                last_sample = now
+
+            if st["phase"] in ("convert", "stopping") and r.finished():
+                st["was_stopped"] = st["phase"] == "stopping"
+                st["phase"] = "flush"
+                flush_thread = threading.Thread(target=finish_auto if st.get("auto") else finish,
+                                                args=(st,) if st.get("auto") else (st["p"],), daemon=True)
+                flush_thread.start()
+            elif st["phase"] == "flush" and not flush_thread.is_alive():
+                st["phase"] = "stopped" if st["was_stopped"] else "done"
+                st["finished_at"] = time.monotonic()
+
+            draw_dashboard(scr, r, st)
+            key = scr.getch()
+
+            if st["phase"] in ("done", "stopped"):
+                if key in (10, 13, curses.KEY_ENTER, 27, ord("q"), ord("Q"), ord(" ")):
+                    return "back"
+                if key in (ord("e"), ord("E")):
+                    return "eject"
+                continue
+            if key != -1 and st["phase"] == "convert":
+                if key in (ord("q"), ord("Q")):
+                    if st.get("confirm_quit"):
+                        st["confirm_quit"] = False
+                        st["phase"] = "stopping"
+                        r.cancel()
+                    else:
+                        st["confirm_quit"] = True
+                elif key != curses.KEY_RESIZE:
+                    st["confirm_quit"] = False
+        except KeyboardInterrupt:
+            if HANGUP.is_set():
+                r.cancel()
+                return None
+            if st["phase"] == "convert":
+                st["phase"] = "stopping"
+                r.cancel()
+        except (curses.error, OSError):
+            HANGUP.set()   # the terminal went away mid-draw
+            r.cancel()
+            return None
+
+
+# ------------------------------------------------------------------ the app
+
+def skip_pattern_count():
+    try:
+        with open(SKIP_FILE) as f:
+            return sum(1 for line in f if line.strip() and not line.startswith("#"))
+    except OSError:
+        return 0
+
+
+def card_track_count():
+    n = 0
+    for root, dirs, files in os.walk(DEST):
+        dirs[:] = [d for d in dirs if d not in SYSTEM_DIRS]
+        n += sum(1 for f in files if os.path.splitext(f)[1].lower() in CARD_AUDIO)
+    return n
+
+
+WATCHER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "nano-sync-watch")
+WATCHER_UNIT = "nano-sync-watch.service"
+
+
+def watcher_state():
+    """'on', 'off' (installed but not running), 'none' (not installed) or 'missing'
+    (nano-sync-watch isn't next to this script)."""
+    if not os.path.exists(os.path.expanduser(f"~/.config/systemd/user/{WATCHER_UNIT}")):
+        return "none" if os.path.exists(WATCHER) else "missing"
+    try:
+        r = subprocess.run(["systemctl", "--user", "is-active", WATCHER_UNIT],
+                           capture_output=True, text=True, timeout=5)
+        return "on" if r.stdout.strip() == "active" else "off"
+    except (OSError, subprocess.SubprocessError):
+        return "off"
+
+
+def get_status(prev=None):
+    """What the status panel shows. Mounts the player if it's plugged in but
+    not mounted. Reuses the previous track count when nothing changed."""
+    nas = nas_state()
+    card_state, card_msg = ensure_card_mounted()
+    st = {"nas": nas,
+          "src": nas in ("connected", "idle", "manual") or os.path.ismount(SRC),
+          "dest": card_state in ("mounted", "auto"),
+          "card_state": card_state,
+          "card_msg": card_msg if card_state in ("elsewhere", "failed") else None,
+          "auto_mounted": card_state == "auto" or bool(prev and prev.get("auto_mounted")
+                                                      and card_state == "mounted"),
+          "skip": skip_pattern_count(),
+          "jellyfin": load_jellyfin(),
+          "last": load_last_sync(),
+          "watcher": watcher_state() if prev is None or "watcher" not in prev else prev["watcher"]}
+    if st["dest"]:
+        try:
+            usage = shutil.disk_usage(DEST)
+            tracks = prev["tracks"] if prev and prev.get("dest") and "tracks" in prev \
+                else card_track_count()
+            st.update(tracks=tracks, used=usage.used, free=usage.free, size=usage.total)
+        except OSError:
+            st["dest"] = False
+    return st
+
+
+ACTIONS = [
+    # key, shortcut, label, description, needs
+    ("sync", "s", "Sync", "Converts and copies only what's new or changed since last time, "
+                          "then updates your playlists.", "both"),
+    ("preview", "p", "Preview changes", "Shows what a sync would add, rename and remove, "
+                                        "without changing anything.", "both"),
+    ("rebuild", "r", "Rebuild player", "Rewrites every album in track order. Use it if albums "
+                                       "show up out of order. Takes about as long as the first sync.", "both"),
+    ("eject", "e", "Eject player", "Safely unmounts the player so you can unplug it.", "dest"),
+    None,
+    ("skip", "l", "Skip list", "Choose albums or tracks to leave off the player. Opens in your "
+                               "text editor.", None),
+    ("jellyfin", "j", "Jellyfin playlists", "Copies your Jellyfin playlists to the player on "
+                                            "every sync (needs player firmware 2.0.0 or later).", None),
+    ("nas", "n", "NAS connection", "Connects the Music share by itself when it's needed, and "
+                                   f"disconnects it {NAS_IDLE_SECONDS} seconds after it's last used.", None),
+    ("auto", "a", "Auto-sync", "Syncs by itself whenever you plug the player in, then unmounts "
+                               "it. Unplugging closes nano-sync. Runs nano-sync-watch in the background.", None),
+    ("quit", "q", "Quit", "", None),
+]
+
+
+class App:
+    def __init__(self, scr):
+        self.scr = scr
+        curses.curs_set(0)
+        try:
+            curses.set_escdelay(25)   # Esc responds at once (the default waits a second)
+        except AttributeError:
+            pass
+        scr.keypad(True)
+        init_colors()
+        self.status = get_status()
+        self.items = [a for a in ACTIONS if a]
+        self.sel = 0
+        self.flash_msg = None   # (text, color, until)
+        self.auto = False       # started by nano-sync-watch: sync, then unmount
+
+    # -- helpers
+
+    def flash(self, text, color=C_GOOD, seconds=6):
+        self.flash_msg = (text, color, time.monotonic() + seconds)
+
+    def enabled(self, action):
+        needs = action[4]
+        if needs == "both":
+            return self.status["src"] and self.status["dest"]
+        if needs == "dest":
+            return self.status["dest"]
+        return True
+
+    def why_disabled(self, action):
+        missing = []
+        if action[4] == "both" and not self.status["src"]:
+            missing.append("the NAS (press n to set it up)")
+        if action[4] in ("both", "dest") and not self.status["dest"]:
+            missing.append("the player")
+        return "Needs " + " and ".join(missing) + "." if missing else ""
+
+    def refresh_status(self, full=False):
+        self.status = get_status(None if full else self.status)
+
+    def suspend(self, fn, *args):
+        """Hand the terminal back for a moment (text editor, sudo)."""
+        curses.def_prog_mode()
+        curses.endwin()
+        UI_ACTIVE.clear()
+        try:
+            return fn(*args)
+        finally:
+            UI_ACTIVE.set()
+            curses.reset_prog_mode()
+            self.scr.clear()
+            self.scr.refresh()
+
+    # -- home screen
+
+    def draw_home(self):
+        s = Screen(self.scr)
+        self.scr.erase()
+        if too_small(s, 60, 20):
+            return s
+        W, H = s.w, s.h
+        st = self.status
+        bold = curses.A_BOLD
+        good, warn, bad, dim = (curses.color_pair(c) for c in (C_GOOD, C_WARN, C_BAD, C_DIM))
+        s.header()
+
+        # status
+        s.box(1, 0, 7, W, "status")
+
+        def row(y, label, dot, text, attr=0):
+            s.put(y, 2, label, dim)
+            s.put(y, 13, "●", dot)
+            s.put(y, 15, text, attr, W - 17)
+
+        nas_text = {"connected": (good, "connected · disconnects by itself when idle"),
+                    "idle": (good, "ready · connects by itself when needed"),
+                    "manual": (good, f"mounted at {SRC}")}
+        dot, text = nas_text.get(st["nas"], (good, f"mounted at {SRC}") if st["src"]
+                                 else (bad, "not set up · press n"))
+        row(2, "NAS", dot, text)
+
+        if st["dest"]:
+            info = f"{st['tracks']:,} tracks · {human(st['free'])} free of {human(st['size'])}"
+            if st["auto_mounted"]:
+                info += " · mounted for you"
+            bar_w = 16 if W >= 90 else 0
+            row(3, "Player", good, info)
+            if bar_w and len(info) + 15 + bar_w + 4 < W:
+                s.bar(3, W - bar_w - 2, bar_w, st["used"] / st["size"],
+                      C_BAD if st["free"] < 2e9 else C_BAR)
+        elif st["card_state"] == "ejected":
+            row(3, "Player", dim, "ejected · safe to unplug")
+        elif st["card_msg"]:
+            row(3, "Player", bad, st["card_msg"], bad)
+        else:
+            row(3, "Player", bad, "not connected · plug it in")
+
+        jf = st["jellyfin"]
+        if jf:
+            host = urllib.parse.urlparse(jf["url"]).netloc or jf["url"]
+            row(4, "Playlists", good, f"from Jellyfin · {jf['user']} on {host}")
+        else:
+            row(4, "Playlists", dim, "off · press j to set up", dim)
+        last = st["last"]
+        row(5, "Last sync", (bad if last and last.get("failed") else good) if last else dim,
+            last_sync_text(last), 0 if last else dim)
+        auto = {"on": (good, "on · syncs when you plug the player in", 0),
+                "off": (warn, "set up but not running · press a", 0),
+                "none": (dim, "off · press a to turn on", dim),
+                "missing": (dim, "off · nano-sync-watch isn't next to this script", dim)}[st["watcher"]]
+        row(6, "Auto-sync", *auto)
+
+        # actions + detail
+        top = 8
+        avail = H - 1 - top
+        two_col = W >= 80
+        list_w = 30 if two_col else W
+        # side by side, both panels fill the window; stacked, the list takes
+        # what it needs and the detail panel gets the rest
+        list_h = avail if two_col else min(len(ACTIONS) + 2, avail)
+        s.box(top, 0, list_h, list_w, "actions")
+        y = top + 1
+        for a in ACTIONS:
+            if y >= top + list_h - 1:
+                break
+            if a is None:
+                s.put(y, 2, "─" * (list_w - 4), curses.color_pair(C_BORDER))
+                y += 1
+                continue
+            idx = self.items.index(a)
+            on = self.enabled(a)
+            attr = 0 if on else dim
+            text = f" {a[1]}  {a[2]}"
+            if idx == self.sel:
+                s.put(y, 1, "▸", curses.color_pair(C_ACCENT) | bold)
+                s.put(y, 2, text.ljust(list_w - 4), attr | curses.A_REVERSE | bold)
+            else:
+                s.put(y, 3, a[1], (curses.color_pair(C_TITLE) | bold) if on else dim)
+                s.put(y, 6, a[2], attr)
+            y += 1
+
+        a = self.items[self.sel]
+        if two_col:
+            dx, dy, dw, dh = list_w, top, W - list_w, list_h
+        else:
+            dx, dy, dw, dh = 0, top + list_h, W, avail - list_h
+        if dh >= 3:
+            s.box(dy, dx, dh, dw, a[2].lower() if a[0] != "quit" else "")
+            lines = textwrap.wrap(a[3], dw - 4) if a[3] else []
+            extra = self.detail_extra(a)
+            reason = self.why_disabled(a) if not self.enabled(a) else ""
+            y = dy + 1
+            for ln in lines:
+                if y < dy + dh - 1:
+                    s.put(y, dx + 2, ln, 0, dw - 4)
+                    y += 1
+            if extra:
+                y += 1
+            for ln, attr in extra:
+                for part in textwrap.wrap(ln, dw - 4) or [""]:
+                    if y < dy + dh - 1:
+                        s.put(y, dx + 2, part, attr, dw - 4)
+                        y += 1
+            if reason and y + 1 < dy + dh - 1:
+                s.put(y + 1, dx + 2, reason, warn, dw - 4)
+
+        # footer
+        fm = self.flash_msg
+        if fm and time.monotonic() < fm[2]:
+            s.put(H - 1, 1, fm[0], curses.color_pair(fm[1]) | bold, W - 2)
+        else:
+            self.flash_msg = None
+            s.footer([("↑↓", "choose"), ("Enter", "select"), (a[1], a[2].lower())])
+        self.scr.refresh()
+        return s
+
+    def detail_extra(self, a):
+        st, dim = self.status, curses.color_pair(C_DIM)
+        key = a[0]
+        if key == "sync":
+            return [(f"NAS {'✓' if st['src'] else '✗'}   Player {'✓' if st['dest'] else '✗'}", dim)]
+        if key == "skip":
+            return [(f"{st['skip']:,} pattern(s) in {SKIP_FILE.replace(os.path.expanduser('~'), '~')}", dim)]
+        if key == "jellyfin":
+            jf = st["jellyfin"]
+            return [(f"On: {jf['user']} at {jf['url']}" if jf else "Off at the moment.", dim)]
+        if key == "nas":
+            if st["nas"] in ("connected", "idle"):
+                return [(f"Set up for {SMB_SHARE}. Only needed again if your NAS password changes.", dim)]
+            return [(f"Not set up yet. You'll need your NAS password for {SMB_USER}.", dim)]
+        if key == "auto":
+            return [({"on": "On. Press Enter to turn it off.",
+                      "off": "Set up, but not running. Press Enter to start it again.",
+                      "none": "Off. Press Enter to turn it on.",
+                      "missing": f"Put nano-sync-watch in {os.path.dirname(WATCHER)} first."}[st["watcher"]],
+                     dim)]
+        if key == "eject" and st["card_state"] == "ejected":
+            return [("Already ejected. It's safe to unplug.", dim)]
+        return []
+
+    def run(self, start=None):
+        UI_ACTIVE.set()
+        if start == "auto":
+            self.auto = True
+            self.activate("sync")
+        elif start:
+            self.activate(start)
+        last_check = time.monotonic()
+        self.scr.timeout(1000)
+        while True:
+            try:
+                if HANGUP.is_set():
+                    return
+                if time.monotonic() - last_check >= 2:
+                    last_check = time.monotonic()
+                    self.refresh_status()
+                self.draw_home()
+                key = self.scr.getch()
+                if key == -1 or key == curses.KEY_RESIZE:
+                    continue
+                if key in (curses.KEY_UP, curses.KEY_DOWN):
+                    step = -1 if key == curses.KEY_UP else 1
+                    self.sel = (self.sel + step) % len(self.items)
+                elif key in (10, 13, curses.KEY_ENTER, ord(" ")):
+                    if self.activate(self.items[self.sel][0]) == "quit":
+                        return
+                elif key == 27:
+                    return
+                elif 0 <= key < 256 and chr(key).lower() in [a[1] for a in self.items]:
+                    k = chr(key).lower()
+                    self.sel = next(i for i, a in enumerate(self.items) if a[1] == k)
+                    if self.activate(self.items[self.sel][0]) == "quit":
+                        return
+                self.scr.timeout(1000)
+            except KeyboardInterrupt:
+                return
+
+    def activate(self, key):
+        a = next(x for x in self.items if x[0] == key)
+        if not self.enabled(a):
+            self.flash(self.why_disabled(a), C_WARN)
+            return None
+        if key == "quit":
+            return "quit"
+        if key in ("sync", "preview", "rebuild"):
+            self.do_sync(key)
+        elif key == "eject":
+            self.do_eject()
+        elif key == "skip":
+            self.do_skip_list()
+        elif key == "jellyfin":
+            self.do_jellyfin()
+        elif key == "nas":
+            self.do_nas()
+        elif key == "auto":
+            self.do_auto()
+        self.refresh_status(full=True)
+        return None
+
+    # -- dialogs
+
+    def dialog_box(self, title, lines, width=66, color=None):
+        s = self.draw_home()
+        W, H = s.w, s.h
+        w = min(width, W - 4)
+        body = []
+        for ln, attr in lines:
+            body += [(part, attr) for part in (textwrap.wrap(ln, w - 4) or [""])]
+        h = min(len(body) + 4, H - 2)
+        y, x = (H - h) // 2, (W - w) // 2
+        s.clear_rect(y, x, h, w)
+        s.box(y, x, h, w, title, curses.color_pair(color) if color else None)
+        for i, (ln, attr) in enumerate(body[:h - 4]):
+            s.put(y + 2 + i, x + 2, ln, attr, w - 4)
+        return s, y, x, h, w
+
+    def message(self, title, lines, color=C_TITLE, keys=(("Enter", "OK"),)):
+        """Show a message and wait for a key. Returns the key pressed."""
+        lines = [(ln, 0) if isinstance(ln, str) else ln for ln in lines]
+        self.scr.timeout(-1)
+        while True:
+            s, y, x, h, w = self.dialog_box(title, lines, color=color)
+            kx = x + 2
+            for k, label in keys:
+                s.put(y + h - 1, kx, f" {k} ", curses.color_pair(C_TITLE) | curses.A_BOLD)
+                s.put(y + h - 1, kx + len(k) + 2, label + " ", curses.color_pair(C_DIM))
+                kx += len(k) + len(label) + 5
+            self.scr.refresh()
+            key = self.scr.getch()
+            if key != curses.KEY_RESIZE:
+                return key
+
+    def confirm(self, title, lines, yes="start"):
+        key = self.message(title, lines, C_WARN, (("y", yes), ("n", "cancel")))
+        return key in (ord("y"), ord("Y"))
+
+    def busy(self, title, text, fn, *args):
+        """Run fn in the background with a spinner. text may use {n} for a
+        progress count that fn reports through the 'progress' callback."""
+        state = {"n": 0}
+        out = {}
+
+        def work():
+            try:
+                out["value"] = fn(*args, progress=lambda n: state.__setitem__("n", n)) \
+                    if "progress" in fn.__code__.co_varnames else fn(*args)
+            except BaseException as e:   # noqa: BLE001 — handed back to the caller
+                out["error"] = e
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        self.scr.timeout(120)
+        i, started = 0, time.monotonic()
+        while t.is_alive():
+            count = format(state["n"], ",")
+            line = f"{SPINNER[i % len(SPINNER)]}  {text.format(n=count)}"
+            secs = int(time.monotonic() - started)
+            s, y, x, h, w = self.dialog_box(title, [(line, 0), (f"{secs}s", curses.color_pair(C_DIM))])
+            self.scr.refresh()
+            self.scr.getch()
+            i += 1
+        self.scr.timeout(1000)
+        if "error" in out:
+            raise out["error"]
+        return out.get("value")
+
+    def form(self, title, intro, fields, submit_label="save", validate=None):
+        """A small form. fields: dicts with label, value, and optional secret,
+        placeholder, toggle. Returns the values, or None if cancelled."""
+        cur, error = 0, None
+        self.scr.timeout(-1)
+        while True:
+            lines = [(ln, 0) for ln in intro] + [("", 0)] * (len(fields) * 2 + 1)
+            if error:
+                lines.append((error, curses.color_pair(C_BAD)))
+            s, y, x, h, w = self.dialog_box(title, lines, width=70)
+            fy = y + 2 + sum(len(textwrap.wrap(ln, w - 4) or [""]) for ln in intro) + 1
+            caret = None
+            for i, f in enumerate(fields):
+                ly = fy + i * 2
+                s.put(ly, x + 2, f["label"], curses.color_pair(C_DIM))
+                fx, fw = x + 18, w - 21
+                if f.get("toggle"):
+                    box = "[x] on" if f["value"] else "[ ] off"
+                    s.put(ly, fx, box, (curses.A_REVERSE if i == cur else 0) | curses.A_BOLD)
+                    continue
+                shown = "•" * len(f["value"]) if f.get("secret") else f["value"]
+                if not f["value"] and f.get("placeholder"):
+                    s.put(ly, fx, f["placeholder"].ljust(fw)[:fw], curses.color_pair(C_DIM) |
+                          (curses.A_UNDERLINE if i == cur else 0))
+                else:
+                    shown = shown[-(fw - 1):]
+                    s.put(ly, fx, shown.ljust(fw)[:fw], curses.A_UNDERLINE if i == cur else 0)
+                if i == cur:
+                    caret = (ly, fx + (len(shown) if f["value"] else 0))
+            kx = x + 2
+            for k, label in (("Enter", submit_label if cur == len(fields) - 1 else "next"),
+                             ("Tab", "move"), ("Esc", "cancel")):
+                s.put(y + h - 1, kx, f" {k} ", curses.color_pair(C_TITLE) | curses.A_BOLD)
+                s.put(y + h - 1, kx + len(k) + 2, label + " ", curses.color_pair(C_DIM))
+                kx += len(k) + len(label) + 5
+            if caret:
+                curses.curs_set(1)
+                try:
+                    self.scr.move(*caret)
+                except curses.error:
+                    pass
+            else:
+                curses.curs_set(0)
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            f = fields[cur]
+            if ch in ("\x1b", 27):
+                curses.curs_set(0)
+                return None
+            if ch in ("\t", curses.KEY_DOWN):
+                cur = (cur + 1) % len(fields)
+            elif ch in (curses.KEY_BTAB, curses.KEY_UP):
+                cur = (cur - 1) % len(fields)
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                if cur < len(fields) - 1:
+                    cur += 1
+                    continue
+                values = [fl["value"] for fl in fields]
+                curses.curs_set(0)
+                if validate:
+                    self.dialog_box(title, [("Checking …", 0)])
+                    self.scr.refresh()
+                    error = validate(values)
+                    if error:
+                        continue
+                return values
+            elif f.get("toggle") and ch == " ":
+                f["value"] = not f["value"]
+            elif f.get("toggle"):
+                continue
+            elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b", 127, 8):
+                f["value"] = f["value"][:-1]
+            elif ch == "\x15":           # Ctrl+U clears the field
+                f["value"] = ""
+            elif isinstance(ch, str) and ch.isprintable():
+                f["value"] += ch
+
+    # -- actions
+
+    def do_sync(self, mode):
+        if mode == "rebuild" and not self.confirm("Rebuild the player?", [
+                "This rewrites every album on the player in track order. It takes about as "
+                "long as the first sync (a couple of hours)."]):
+            return
+        try:
+            p = self.busy("Scanning", "Scanning your library · {n} tracks", prepare, mode)
+        except SyncError as e:
+            self.message("Can't sync yet", [str(e)], C_WARN)
+            return
+        if mode == "preview":
+            if self.preview(p) == "sync":
+                self.do_sync("sync")
+            return
+
+        self.busy("Getting ready", "Tidying up the player …", apply_changes, p)
+        if not p.todo:
+            self.busy("Finishing", "Writing playlists and changes …", finish, p)
+            save_last_sync(p)
+            lines = [f"All {p.stats['uptodate']:,} tracks are already on the player."]
+            if p.renamed:
+                lines.append(f"Renamed {p.renamed:,} file(s).")
+            if p.removed:
+                lines.append(f"Removed {p.removed:,} file(s) that no longer belong.")
+            if p.built is not None:
+                lines.append(f"Playlists: {len(p.built)} on the player ({p.playlists} updated).")
+            lines += [(f"! {m}", curses.color_pair(C_WARN)) for k, m in p.notes if k == "warn"]
+            if self.auto:
+                ok, msg = eject_player(power_off=False)
+                lines += ["", (msg, curses.color_pair(C_GOOD if ok else C_WARN) | curses.A_BOLD)]
+                self.message("Nothing new", lines, C_GOOD, (("Enter", "OK"),))
+                return
+            key = self.message("Nothing new", lines, C_GOOD, (("Enter", "OK"), ("e", "eject player")))
+            if key in (ord("e"), ord("E")):
+                self.do_eject()
+            return
+
+        r = Runner(p.todo)
+        st = {"phase": "convert", "p": p, "dev": card_block_device(), "cpu": Rate(), "io": Rate(),
+              "auto": self.auto}
+        try:
+            result = dashboard(self.scr, r, st)
+        finally:
+            r.cleanup()
+            if HANGUP.is_set():
+                os.sync()
+        save_last_sync(p, r, stopped=st["phase"] != "done")
+        if result == "eject":
+            self.do_eject()
+
+    def preview(self, p):
+        rows = [("Nothing has been changed. This is what a sync would do:", curses.A_BOLD), ("", 0)]
+        dim = curses.color_pair(C_DIM)
+        rows += [
+            (f"  Write      {len(p.todo):,} track(s) in {p.stats['albums']:,} album(s)", 0),
+            (f"  Rename     {len(p.renames):,} file(s) to their new names", 0),
+            (f"  Remove     {len(p.stale):,} file(s) no longer in the library", 0),
+            (f"  Keep       {p.stats['uptodate']:,} track(s) already on the player", 0),
+            (f"  Skip       {p.stats['skipped']:,} file(s) on the skip list", 0),
+        ]
+        if p.built is not None:
+            rows.append((f"  Playlists  {len(p.built)} from Jellyfin "
+                         f"({sum(len(v) for v in p.built.values()):,} tracks)", 0))
+        for k, m in p.notes:
+            if k == "warn":
+                rows.append((f"  ! {m}", curses.color_pair(C_WARN)))
+
+        def section(name, items, color=0):
+            if items:
+                rows.extend([("", 0), (f"{name} ({len(items):,})", curses.color_pair(C_TITLE) | curses.A_BOLD)])
+                rows.extend((f"  {it}", color) for it in items)
+        section("Remove", p.stale, curses.color_pair(C_WARN))
+        section("Rename", [f"{os.path.relpath(o, DEST)}  →  {os.path.basename(n)}" for o, n in p.renames])
+        section("Write", [j.rel for j in p.todo])
+        section("Playlists", [f"{name[:-4]}  ({len(v)} tracks)" for name, v in (p.built or {}).items()], dim)
+
+        top = 0
+        self.scr.timeout(-1)
+        while True:
+            s = Screen(self.scr)
+            self.scr.erase()
+            if too_small(s, 60, 12):
+                self.scr.getch()
+                continue
+            s.header("Preview", curses.color_pair(C_TITLE))
+            view_h = s.h - 4
+            s.box(1, 0, s.h - 2, s.w, "preview")
+            top = max(0, min(top, len(rows) - view_h))
+            for i, (text, attr) in enumerate(rows[top:top + view_h]):
+                s.put(2 + i, 2, text, attr, s.w - 4)
+            if len(rows) > view_h:
+                s.put(s.h - 2, s.w - 22, f" {top + 1}–{min(top + view_h, len(rows))} of {len(rows)} ",
+                      curses.color_pair(C_DIM))
+            s.footer([("↑↓", "scroll"), ("PgUp/PgDn", "page"), ("s", "sync now"), ("Esc", "back")])
+            self.scr.refresh()
+            key = self.scr.getch()
+            if key in (27, ord("q"), ord("Q"), 10, 13, curses.KEY_ENTER):
+                return None
+            if key in (ord("s"), ord("S")):
+                return "sync"
+            top += {curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -view_h,
+                    curses.KEY_NPAGE: view_h, curses.KEY_HOME: -10**9, curses.KEY_END: 10**9,
+                    ord("k"): -1, ord("j"): 1, ord(" "): view_h}.get(key, 0)
+
+    def do_auto(self):
+        state = self.status["watcher"]
+        if state == "missing":
+            self.message("nano-sync-watch not found", [
+                f"Put nano-sync-watch in {os.path.dirname(WATCHER)}, next to nano-sync, then try again."], C_WARN)
+            return
+        if state == "on":
+            if not self.confirm("Turn off auto-sync?", [
+                    "nano-sync will no longer open by itself when you plug the player in."], yes="turn off"):
+                return
+            args, done = ["--uninstall"], "Auto-sync is off."
+        else:
+            args, done = ["--install"], "Auto-sync is on. Plug the player in to sync."
+        r = subprocess.run([sys.executable, WATCHER, *args], capture_output=True, text=True)
+        if r.returncode == 0:
+            self.flash(done)
+        else:
+            self.message("Couldn't change auto-sync", [(r.stderr or r.stdout).strip() or "Unknown error."], C_WARN)
+
+    def do_eject(self):
+        ok, msg = self.busy("Ejecting", "Ejecting the player …", eject_player)
+        self.flash(msg, C_GOOD if ok else C_BAD, 10)
+
+    def do_skip_list(self):
+        load_skip_list()   # creates it with instructions if it doesn't exist yet
+        editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") \
+            or next((e for e in ("nano", "vim", "vi") if shutil.which(e)), None)
+        if not editor:
+            self.message("No text editor found", [f"Open {SKIP_FILE} in any text editor."], C_WARN)
+            return
+        self.suspend(subprocess.run, [*shlex.split(editor), SKIP_FILE])
+        n = skip_pattern_count()
+        self.flash(f"Skip list saved · {n} pattern(s). They take effect on the next sync.")
+
+    def do_jellyfin(self):
+        cur = load_jellyfin() or {}
+        try:
+            with open(JELLYFIN_FILE) as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            saved = {}
+        fields = [
+            {"label": "Copy playlists", "value": bool(cur) or not saved, "toggle": True},
+            {"label": "Address", "value": saved.get("url", JELLYFIN_DEFAULT_URL)},
+            {"label": "Username", "value": saved.get("user", JELLYFIN_DEFAULT_USER)},
+            {"label": "API key", "value": "", "secret": True,
+             "placeholder": "unchanged" if saved.get("api_key") else "from Dashboard → API Keys"},
+        ]
+        found = {}
+
+        def validate(values):
+            on, url, user, key = values
+            if not on:
+                return None
+            key = key.strip() or saved.get("api_key", "")
+            if not key:
+                return "Enter an API key (Jellyfin Dashboard → API Keys)."
+            url = url.strip()
+            if not url.startswith(("http://", "https://")):
+                url = "http://" + url
+            cfg = {"url": url.rstrip("/"), "user": user.strip(), "api_key": key}
+            try:
+                found["playlists"] = fetch_playlists(cfg)
+            except Exception as e:  # noqa: BLE001 — show any connection problem plainly
+                return f"Couldn't get your playlists: {e}"
+            found["cfg"] = cfg
+            return None
+
+        values = self.form("Jellyfin playlists", [
+            "Your Jellyfin playlists are copied to the player's !Playlists folder on every "
+            "sync. The player needs firmware 2.0.0 or later to show them."], fields, validate=validate)
+        if values is None:
+            return
+        if not values[0]:
+            if saved:
+                saved["enabled"] = False
+                save_jellyfin(saved)
+            self.flash("Playlists turned off. Playlists already on the player are left as they are.")
+            return
+        cfg = dict(found["cfg"], enabled=True)
+        save_jellyfin(cfg)
+        pls = found["playlists"]
+        lines = [f"Found {len(pls)} playlist(s). They'll be copied on the next sync.", ""]
+        names = [f[:-4] for f in build_playlists(pls, {}, cfg["user"])[0]]   # as they'll be named
+        lines += [f"  · {name}  ({len(t)} tracks)" for name, (_, t) in list(zip(names, pls))[:10]]
+        if len(pls) > 10:
+            lines.append(f"  … and {len(pls) - 10} more")
+        self.message("Jellyfin connected", lines, C_GOOD)
+
+    def do_nas(self):
+        if not cifs_installed():
+            self.message("One thing to install first", [
+                "The NAS connection needs the SMB client. Install it, then try again:", "",
+                ("    sudo pacman -S cifs-utils", curses.A_BOLD)], C_WARN)
+            return
+        values = self.form("NAS connection", [
+            f"Sets up {SMB_SHARE} to connect read-only at {SRC} whenever nano-sync needs it, "
+            f"and disconnect {NAS_IDLE_SECONDS} seconds after it's last used (a standard "
+            "systemd automount).",
+            "Next, sudo will ask for your computer's password in the terminal."],
+            [{"label": f"Password ({SMB_USER})", "value": "", "secret": True}], submit_label="set up")
+        if values is None:
+            return
+        if not values[0]:
+            self.message("No password entered", ["Nothing was changed."], C_WARN)
+            return
+        if not self.suspend(install_nas, values[0]):
+            self.message("Setup didn't finish", ["Nothing was connected. (sudo was cancelled or failed.)"], C_WARN)
+            return
+        n = self.busy("NAS connection", "Checking the connection …", probe_nas)
+        if n is not None:
+            self.message("NAS connected", [f"Connected ({n} folders in the share).",
+                                           "It connects and disconnects by itself from now on."], C_GOOD)
+        else:
+            mount, _ = nas_units()
+            self.message("Saved, but the NAS didn't connect", [
+                "A wrong password is the usual cause; set it up again to re-enter it.",
+                "Otherwise check the NAS is on and reachable.", "",
+                (f"Details:  journalctl -u {mount} -n 20", curses.color_pair(C_DIM))], C_WARN)
+
+
+# ------------------------------------------------------------------ without the app
+
+def plain(r, st):
+    """Used when the output isn't a terminal (e.g. started automatically)."""
+    r.start()
+    seen, last = 0, 0.0
+    try:
+        while not r.finished():
+            time.sleep(1)
+            with r.lock:
+                fails = r.failed[seen:]
+                seen = len(r.failed)
+                done, total = r.done, r.total
+            for rel, err in fails:
+                say(f"FAILED: {rel} — {err}", flush=True)
+            if time.monotonic() - last >= 30:
+                say(f"[{done}/{total}] {done * 100 // max(total, 1)}%", flush=True)
+                last = time.monotonic()
+    except KeyboardInterrupt:
+        r.cancel()
+        while not r.finished():
+            time.sleep(0.2)
+        st["phase"] = "stopped"
+    say("Writing playlists and cached data to the player…", flush=True)
+    finish(st["p"])
+    st.setdefault("finished_at", time.monotonic())
+    if st["phase"] != "stopped":
+        st["phase"] = "done"
+
+
+def run_plain(mode):
+    """Text-only sync or preview, for scripts and automatic runs."""
+    say(f"Scanning {SRC} …", flush=True)
+    try:
+        p = prepare(mode)
+    except SyncError as e:
+        die(str(e))
+    say(f"Scanned {p.stats['tracks']:,} tracks.")
+    if mode == "preview":
+        say("Preview — nothing has been changed.\n")
+        say(f"  Write      {len(p.todo):,} track(s) in {p.stats['albums']:,} album(s)")
+        say(f"  Rename     {len(p.renames):,} file(s) to their new names")
+        say(f"  Remove     {len(p.stale):,} file(s) no longer in the library")
+        say(f"  Keep       {p.stats['uptodate']:,} track(s) already on the player")
+        say(f"  Skip       {p.stats['skipped']:,} file(s) on the skip list")
+        if p.built is not None:
+            say(f"  Playlists  {len(p.built)} from Jellyfin")
+        for k, m in p.notes:
+            if k == "warn":
+                say(f"  warning: {m}")
+        details = ([f"remove    {rel}" for rel in p.stale]
+                   + [f"rename    {os.path.relpath(o, DEST)}  →  {os.path.basename(n)}" for o, n in p.renames]
+                   + [f"write     {j.rel}" for j in p.todo]
+                   + [f"playlist  {name}  ({len(v)} tracks)" for name, v in (p.built or {}).items()])
+        if details:
+            say("\nDetails:\n\n" + "\n".join(details))
+        return
+
+    apply_changes(p)
+    if not p.todo:
+        say(f"Nothing new — all {p.stats['uptodate']:,} tracks are already on the player.")
+        finish(p)
+        save_last_sync(p)
+        if p.renamed:
+            say(f"Renamed {p.renamed:,} file(s).")
+        if p.removed:
+            say(f"Removed {p.removed:,} file(s).")
+        if p.playlists:
+            say(f"Updated {p.playlists} playlist(s).")
+        for k, m in p.notes:
+            if k == "warn":
+                say(f"warning: {m}")
+        return
+
+    r = Runner(p.todo)
+    st = {"phase": "convert", "p": p}
+    t0 = time.monotonic()
+    try:
+        plain(r, st)
+    finally:
+        r.cleanup()
+        if HANGUP.is_set():
+            os.sync()
+    save_last_sync(p, r, stopped=st["phase"] != "done")
+    if HANGUP.is_set():
+        return
+    card = shutil.disk_usage(DEST)
+    ended = st.get("finished_at", time.monotonic())
+    say(("Stopped" if st["phase"] == "stopped" else "Finished") + f" after {fmt_time(ended - t0)}.")
+    say(f"  Synced     {r.written:,} of {r.total:,} track(s), {human(r.bytes)}")
+    say(f"  On player  {p.stats['uptodate'] + r.written:,} tracks · "
+        f"{human(card.used)} used, {human(card.free)} free")
+    if p.renamed:
+        say(f"  Renamed    {p.renamed:,} file(s)")
+    if p.removed:
+        say(f"  Removed    {p.removed:,} file(s)")
+    if p.built is not None:
+        say(f"  Playlists  {len(p.built)} on the player ({p.playlists} updated)")
+    for k, m in p.notes:
+        if k == "warn":
+            say(f"  warning: {m}")
+    if r.failed:
+        say(f"\n{len(r.failed)} track(s) failed — run again to retry:")
+        for rel, err in r.failed:
+            say(f"  ✗ {rel}\n      {err}")
+        sys.exit(1)
+
+
+# ------------------------------------------------------------------ main
+
+def _on_hangup(signum, frame):
+    # Closing the terminal window sends SIGHUP; a shutdown or `kill` sends
+    # SIGTERM. Either way: stop cleanly, don't just vanish mid-write.
+    HANGUP.set()
+    raise KeyboardInterrupt
+
+
+def main():
+    args = sys.argv[1:]
+    modes = {"-n": "preview", "--dry-run": "preview", "--rebuild": "rebuild", "--auto": "auto"}
+    if len(args) > 1 or (args and args[0] not in modes):
+        print(__doc__)
+        sys.exit(2)
+    for tool in ("ffmpeg", "ffprobe"):
+        if not shutil.which(tool):
+            die(f"{tool} isn't installed (sudo pacman -S ffmpeg)")
+    signal.signal(signal.SIGHUP, _on_hangup)
+    signal.signal(signal.SIGTERM, _on_hangup)
+    mode = modes.get(args[0]) if args else None
+    if mode != "preview" and not take_lock():
+        if mode == "auto":
+            return   # already open in another window, which will see the player itself
+        die("nano-sync is already open in another window.")
+
+    try:
+        if mode == "preview" or not sys.stdout.isatty():
+            run_plain(mode or "sync")   # text output: --dry-run, or no terminal
+            if mode == "auto":
+                say(eject_player(power_off=False)[1])
+            return
+        locale.setlocale(locale.LC_ALL, "")
+        curses.wrapper(lambda scr: App(scr).run(start=mode))
+    except KeyboardInterrupt:
+        pass
+    except (curses.error, OSError):
+        if not HANGUP.is_set():
+            raise
+    finally:
+        UI_ACTIVE.clear()
+
+
+if __name__ == "__main__":
+    main()

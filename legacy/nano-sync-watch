@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""nano-sync-watch — open nano-sync whenever the player is plugged in.
+
+Runs quietly in the background as a systemd user service. It uses no CPU while
+it waits: it sleeps until the system reports a drive being plugged in or
+removed (via udev), rather than checking on a timer.
+
+  * Player plugged in (its card, labelled "Nano"): mount the card, check the
+    NAS can be reached, then open "nano-sync --auto" in a Konsole window. That
+    syncs, then unmounts the player when it's done.
+  * Player unplugged: close nano-sync. It's asked to stop first, so a sync in
+    progress stops cleanly; if it hasn't closed after 20 seconds, it's forced.
+
+Usage:
+  nano-sync-watch              run (normally started by systemd)
+  nano-sync-watch --install    run it in the background from now on
+  nano-sync-watch --uninstall  stop it and remove it
+  nano-sync-watch --status     say whether it's running
+
+Keep it in the same folder as nano-sync. Settings can be overridden with
+environment variables: NANO_SYNC (path to nano-sync), NANO_SYNC_NAS
+(host:port to check, default NAS:445), NANO_SYNC_TERMINAL (command that
+opens a terminal and runs what follows it, default "konsole --hide-menubar -e").
+"""
+
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+MAIN = os.environ.get("NANO_SYNC", os.path.join(HERE, "nano-sync"))
+
+# Drive label -> what to run when it's plugged in. The iPod gets its own entry
+# here once its profile exists.
+DEVICES = {
+    "Nano": [MAIN, "--auto"],
+}
+
+NAS = os.environ.get("NANO_SYNC_NAS", "NAS:445")
+TERMINAL = shlex.split(os.environ.get("NANO_SYNC_TERMINAL", "konsole --hide-menubar -e"))
+PID_FILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "nano-sync.pid")
+UNIT = "nano-sync-watch.service"
+UNIT_PATH = os.path.expanduser(f"~/.config/systemd/user/{UNIT}")
+STOP_GRACE = 20   # seconds nano-sync gets to stop cleanly before it's forced
+
+
+def log(msg):
+    print(msg, flush=True)   # ends up in: journalctl --user -u nano-sync-watch
+
+
+def notify(title, body):
+    try:
+        subprocess.Popen(["notify-send", "-a", "nano-sync", "-i", "media-flash", title, body],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+
+
+def decode_label(event):
+    """udev gives labels escaped (spaces as \\x20) in ID_FS_LABEL_ENC."""
+    enc = event.get("ID_FS_LABEL_ENC")
+    if enc is None:
+        return event.get("ID_FS_LABEL")
+    out, i = "", 0
+    while i < len(enc):
+        if enc.startswith("\\x", i) and i + 4 <= len(enc):
+            try:
+                out += chr(int(enc[i + 2:i + 4], 16))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        out += enc[i]
+        i += 1
+    return out
+
+
+def nas_reachable():
+    host, _, port = NAS.rpartition(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=3):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def running_pid():
+    """PID of the open nano-sync, if any (it records itself in PID_FILE)."""
+    try:
+        with open(PID_FILE) as f:
+            pid = int(f.read().strip() or 0)
+        if pid:
+            os.kill(pid, 0)
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def stop_main():
+    pid = running_pid()
+    if not pid:
+        return
+    log(f"player unplugged: stopping nano-sync (pid {pid})")
+    try:
+        os.kill(pid, signal.SIGTERM)   # nano-sync stops cleanly on this
+    except OSError:
+        return
+
+    def force_later():
+        for _ in range(STOP_GRACE * 10):
+            time.sleep(0.1)
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return
+        log(f"nano-sync didn't close within {STOP_GRACE}s, forcing it")
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    threading.Thread(target=force_later, daemon=True).start()
+
+
+def plugged_in(dev, label):
+    log(f"{label} plugged in ({dev})")
+    # Mount it (desktop auto-mounting may already have; that's fine).
+    subprocess.run(["udisksctl", "mount", "-b", dev, "--no-user-interaction"],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if running_pid():
+        log("nano-sync is already open; it will see the player itself")
+        return
+    if not nas_reachable():
+        log("NAS not reachable; not syncing this time")
+        notify("Player connected", "Couldn't reach the NAS, so it won't sync this time.")
+        return
+    cmd = TERMINAL + DEVICES[label]
+    log("starting: " + " ".join(shlex.quote(c) for c in cmd))
+    try:
+        subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log(f"couldn't open the terminal: {e}")
+        notify("Player connected", f"Couldn't open nano-sync ({e}).")
+
+
+def watch():
+    if not os.path.exists(MAIN):
+        sys.exit(f"nano-sync not found at {MAIN}; keep both scripts in the same folder")
+    present = {}   # device -> label, for drives we've handled
+    mon = subprocess.Popen(["udevadm", "monitor", "--udev", "--subsystem-match=block", "--property"],
+                           stdout=subprocess.PIPE, text=True, bufsize=1)
+    log(f"watching for: {', '.join(DEVICES)}")
+    event = {}
+    for line in mon.stdout:          # blocks here (no CPU) until udev reports something
+        line = line.rstrip("\n")
+        if line:
+            if "=" in line and not line.startswith(("UDEV", "KERNEL")):
+                key, _, value = line.partition("=")
+                event[key] = value
+            continue
+        if not event:
+            continue
+        action, dev = event.get("ACTION"), event.get("DEVNAME")
+        label = decode_label(event)
+        if action in ("add", "change") and label in DEVICES and dev and dev not in present:
+            present[dev] = label
+            threading.Thread(target=plugged_in, args=(dev, label), daemon=True).start()
+        elif action == "remove" and dev in present:
+            log(f"{present.pop(dev)} unplugged ({dev})")
+            stop_main()
+        event = {}
+    sys.exit("udevadm monitor stopped")
+
+
+def install():
+    os.makedirs(os.path.dirname(UNIT_PATH), exist_ok=True)
+    with open(UNIT_PATH, "w") as f:
+        f.write(f"""[Unit]
+Description=Open nano-sync when the music player is plugged in
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart={shlex.quote(sys.executable)} {shlex.quote(os.path.realpath(__file__))}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
+""")
+    for args in (["daemon-reload"], ["enable", "--now", UNIT]):
+        r = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit((r.stderr or r.stdout).strip() or f"systemctl --user {' '.join(args)} failed")
+    print("Auto-sync is on: plug the player in to sync.")
+
+
+def uninstall():
+    subprocess.run(["systemctl", "--user", "disable", "--now", UNIT], capture_output=True)
+    try:
+        os.remove(UNIT_PATH)
+    except FileNotFoundError:
+        pass
+    subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
+    print("Auto-sync is off.")
+
+
+def status():
+    if not os.path.exists(UNIT_PATH):
+        print("Auto-sync is off (not installed).")
+        return
+    r = subprocess.run(["systemctl", "--user", "is-active", UNIT], capture_output=True, text=True)
+    print("Auto-sync is on." if r.stdout.strip() == "active"
+          else f"Auto-sync is installed but not running ({r.stdout.strip()}). "
+               f"See: journalctl --user -u {UNIT}")
+
+
+if __name__ == "__main__":
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    actions = {"": watch, "--install": install, "--uninstall": uninstall, "--status": status}
+    if arg not in actions:
+        print(__doc__)
+        sys.exit(2)
+    try:
+        actions[arg]()
+    except KeyboardInterrupt:
+        pass

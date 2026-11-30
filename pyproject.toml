@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]   # (SPDX licence field)
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "music-sync"
+version = "0.5.9"
+description = "Keep music players in sync with a music library: a KDE app and a command line"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+readme = "README.md"
+
+[project.scripts]
+music-sync = "musicsync.cli:main"
+
+[project.gui-scripts]
+music-sync-app = "musicsync.app.main:main"
+
+[tool.setuptools]
+packages = ["musicsync", "musicsync.app", "musicsync.app.qml"]
+
+[tool.setuptools.package-data]
+"musicsync.app.qml" = ["*.qml"]
+
+# Checked with `ruff check musicsync`
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "B", "BLE", "C4", "PERF", "PLE", "RET", "UP", "RUF"]
+ignore = [
+    "B905",     # zip() without strict=: the lists are the same length by construction
+    "C408",     # dict(key=value) reads better for the presets
+    "E731",     # small lambdas given a name
+    "RUF001", "RUF002", "RUF003",   # the text uses real punctuation: ×, –, ’
+    "RUF005",   # list concatenation
+    "UP017",    # datetime.timezone.utc
+]

@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.ruff_cache/
+.venv/
+
+# Flatpak build output (build files live in ~/.cache/music-sync-flatpak)
+dist/
+.flatpak-builder/
+packaging/flatpak/python3-deps.json
+
+# Arch package build output
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.*
+packaging/arch/*.tar.gz
+
+# Never commit secrets or exported settings
+*.musicsync-settings
+jellyfin.cfg
+nas.cfg
+.env

@@ -1,0 +1,124 @@
+# Music Sync as a Flatpak: one file anyone can install (Steam Deck included).
+# Build it with ./build.sh, which also pins the source archives and the
+# Python dependencies on first run.
+id: com.ballycon.MusicSync
+runtime: org.kde.Platform        # has Kirigami, Kirigami Addons, KNotifications and the Breeze style
+runtime-version: '6.11'
+sdk: org.kde.Sdk
+base: io.qt.PySide.BaseApp       # PySide6, matched to the runtime's Qt
+base-version: '6.11'
+command: music-sync-app
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --share=network                                 # the NAS and Jellyfin
+  - --filesystem=/run/media                         # players and SD cards (Steam Deck, Arch, Fedora…)
+  - --filesystem=/media                             # players on Debian/Ubuntu
+  - --filesystem=xdg-music:ro                       # the usual music folder (only ever read)
+  - --filesystem=/mnt:ro                            # music on drives mounted by hand
+  - --system-talk-name=org.freedesktop.UDisks2      # mounting, ejecting and noticing players
+  - --talk-name=org.kde.StatusNotifierWatcher       # the tray icon
+  - --own-name=org.kde.StatusNotifierItem-2-1
+
+build-options:
+  env:
+    - BASEAPP_REMOVE_WEBENGINE=1
+    - BASEAPP_DISABLE_NUMPY=1
+
+cleanup:
+  - /include
+  - /lib/pkgconfig
+  - /share/pkgconfig
+  - /share/man
+  - /share/doc
+  - /share/gtk-doc
+  - /share/ffmpeg
+  - '*.la'
+  - '*.a'
+cleanup-commands:
+  - /app/cleanup-BaseApp.sh
+
+modules:
+  # --- libgpod: reading and writing an iPod's music database (Apple firmware)
+  - name: intltool              # (only needed to build libgpod)
+    cleanup: ['*']
+    sources:
+      - type: archive
+        url: https://launchpad.net/intltool/trunk/0.51.0/+download/intltool-0.51.0.tar.gz
+        sha256: 67c74d94196b153b774ab9f89b2fa6c6ba79352407037c8c14d5aeb334e959cd
+
+  - name: libplist
+    config-opts: [--disable-static, --without-cython]
+    cleanup: [/bin]
+    sources:
+      - type: archive
+        url: https://github.com/libimobiledevice/libplist/releases/download/2.6.0/libplist-2.6.0.tar.bz2
+        sha256: 67be9ee3169366589c92dc7c22809b90f51911dd9de22520c39c9a64fb047c9c
+
+  - name: libgpod
+    config-opts:
+      - --disable-static
+      - --without-hal
+      - --disable-udev
+      - --disable-pygobject
+      - --with-python=no
+      - --disable-gtk-doc
+      - --disable-more-warnings
+    build-options:
+      # 2013 code: let today's compiler build it as C17 without new hard errors
+      cflags: -std=gnu17 -Wno-error=incompatible-pointer-types -Wno-error=implicit-function-declaration -Wno-error=int-conversion
+    cleanup: [/bin, /lib/udev]
+    sources:
+      - type: archive
+        url: https://downloads.sourceforge.net/project/gtkpod/libgpod/libgpod-0.8/libgpod-0.8.3.tar.bz2
+        sha256: 638a7959d04e95f1e62abad02bd33702e4e8dfef98485ac7d9d50395c37e955d
+      - type: shell          # libplist 2.x renamed its pkg-config module (as Arch does)
+        commands:
+          - sed -i -e 's/libplist >= 1.0/libplist-2.0 >= 2.0/g' configure
+
+  # --- ffmpeg (with LAME for MP3): converting, cover art and reading tags
+  - name: lame
+    config-opts: [--disable-static, --disable-frontend]
+    sources:
+      - type: archive
+        url: https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz
+        sha256: ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e
+      - type: shell          # (an exported symbol that no longer exists; distros drop it too)
+        commands:
+          - sed -i -e '/lame_init_old/d' include/libmp3lame.sym
+
+  - name: ffmpeg
+    config-opts:
+      - --disable-shared          # private copy: doesn't touch the runtime's own libraries
+      - --enable-static
+      - --disable-autodetect
+      - --enable-zlib
+      - --enable-libmp3lame
+      - --disable-ffplay
+      - --disable-doc
+      - --disable-debug
+      - --disable-network
+    sources:
+      - type: archive
+        # (from the official GitHub mirror: ffmpeg.org is often slow to answer)
+        url: https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n7.1.1.tar.gz
+        sha256: f117507dc501f2a6c11f9241d8d0c3213846cfad91764361af37befd6b6c523d
+
+  # --- Python: D-Bus (UDisks, portals) and the built-in SMB client for NAS shares
+  - python3-deps.json
+
+  # --- Music Sync itself
+  - name: music-sync
+    buildsystem: simple
+    build-commands:
+      - pip3 install --no-build-isolation --no-deps --prefix=${FLATPAK_DEST} .
+      - install -Dm644 packaging/flatpak/${FLATPAK_ID}.desktop -t ${FLATPAK_DEST}/share/applications
+      - install -Dm644 packaging/flatpak/${FLATPAK_ID}.metainfo.xml -t ${FLATPAK_DEST}/share/metainfo
+      - install -Dm644 packaging/flatpak/${FLATPAK_ID}.svg -t ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps
+    sources:
+      - type: dir
+        path: ../..
+        skip: [dist, build, packaging/arch/pkg, packaging/arch/src]
