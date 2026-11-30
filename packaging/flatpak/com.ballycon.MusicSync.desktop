@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Music Sync
+GenericName=Music Player Sync
+Comment=Keep your music players in sync with your library
+Exec=music-sync-app
+Icon=com.ballycon.MusicSync
+Terminal=false
+Categories=AudioVideo;Audio;Qt;KDE;
+Keywords=ipod;rockbox;mp3;player;jellyfin;sync;nas;
