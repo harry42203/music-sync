@@ -95,7 +95,9 @@ def status(mount, *, usb_product=None, latest=None):
     target = info["target"] if state != "apple" else (TARGET if usb_product == USB_PRODUCT else "")
     ver = (rw if rw and rw != "?" else info["version"]) or None
     mark = installer.read_mark(mount)
-    unfinished = {"to": mark.to, "from": mark.from_, "tag": mark.tag} if mark and mark.applies_to(info["version"] or None) else None
+    unfinished = None
+    if mark and mark.applies_to(info["version"] or None):
+        unfinished = {"to": mark.to, "from": mark.from_, "tag": mark.tag}
     lat = latest.version if latest and latest.version else None
     return {
         "state": state, "version": ver, "custom": state == "rockwheel" and version.parse(ver or "") is None,
