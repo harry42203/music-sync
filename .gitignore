@@ -22,3 +22,6 @@ packaging/arch/*.tar.gz
 jellyfin.cfg
 nas.cfg
 .env
+helper/musicsync-ipodpatcher
+helper/ipodpatcher-ref
+.pytest_cache/
