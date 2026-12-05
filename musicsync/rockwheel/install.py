@@ -491,14 +491,19 @@ def _finish(fs):
         raise _write_failed(MARK, e) from None
 
 
-def run(fs, firmware, games, plan, *, to, tag, stop, progress=None):
-    """Room, copy, check and finish. Raises RockWheelError: "no-room" (nothing
-    written), or with changed=True a stop or a failure that a second run
-    finishes."""
+def check_room(fs, plan, firmware, games):
+    """Raise "no-room" (nothing written) if the files won't fit."""
     room = space(fs, plan, firmware, games)
     if room.need > room.free:
         raise RockWheelError("no-room", f"The iPod needs {room.short_mb} MB more free space for RockWheel. Free "
                                         "some up (leave a few albums off) and try again. Nothing was changed.")
+
+
+def run(fs, firmware, games, plan, *, to, tag, stop, progress=None):
+    """Room, copy, check and finish. Raises RockWheelError: "no-room" (nothing
+    written), or with changed=True a stop or a failure that a second run
+    finishes."""
+    check_room(fs, plan, firmware, games)
     out = _copy(fs, firmware, games, plan, to, tag, stop, progress)
     out.rewritten = _check(fs, firmware, games, plan, stop, progress)
     _finish(fs)

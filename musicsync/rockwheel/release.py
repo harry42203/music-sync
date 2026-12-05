@@ -199,3 +199,35 @@ def download(tag, cache_dir, *, net=None, progress=None):
     files = source.files_in(folder, tag)
     _write_json(verified, got)
     return files
+
+
+def bootloader(tag, cache_dir, *, net=None):
+    """Only a release's bootloader (for a first install from one's own build,
+    which has none), checked against its SHA256SUMS and the known ones."""
+    if not _TAG.fullmatch(tag or ""):
+        raise RockWheelError("bad-tag", f"{tag!r} isn't a release tag (like v2.2.1).")
+    folder = Path(cache_dir) / "rockwheel" / tag
+    path = folder / source.BOOTLOADER
+    try:
+        source.check_bootloader(path)
+        return path
+    except (OSError, RockWheelError):
+        pass
+    net = net or Net()
+    folder.mkdir(parents=True, exist_ok=True)
+    try:
+        sums = source.read_sums(_fetch(net, tag, source.SUMS, folder, LIMIT_SMALL))
+        if source.BOOTLOADER not in sums:
+            raise RockWheelError("not-in-release", f"RockWheel {tag} has no bootloader for the iPod Video.")
+        _fetch(net, tag, source.BOOTLOADER, folder, LIMIT_SMALL)
+    except NotFound:
+        raise RockWheelError("not-a-release", f"RockWheel has no release {tag}.") from None
+    except NetError as e:
+        raise RockWheelError("download", f"Couldn't download RockWheel's bootloader: {e}.") from None
+    try:
+        source.check_sum(path, sums, f"The download of {source.BOOTLOADER}")
+        source.check_bootloader(path)
+    except RockWheelError:
+        path.unlink(missing_ok=True)
+        raise
+    return path

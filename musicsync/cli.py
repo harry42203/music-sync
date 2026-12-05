@@ -13,6 +13,9 @@ terminal.
   music-sync preview --drive DRIVE --preset P [--skip-list FILE]   (a drive not set up yet; read only)
   music-sync ipod-check [PLAYER] [--no-pictures]   check the iPod: database, files, cover art (changes nothing)
   music-sync ipod-restore PLAYER [BACKUP] [--yes]   list the iPod's database back-ups, or restore one
+  music-sync rockwheel status|install|uninstall [PLAYER] [--file PATH | --tag TAG] [--games keep|add|remove]
+                     [--delete-files] [--dry-run] [--no-eject] [--yes] [--events]
+                                     RockWheel on an iPod Video: what's on it, install or update it, take it off
   music-sync playlist-test [PLAYER]  test playlists in every path style
   music-sync eject PLAYER
   music-sync source --nas //HOST/SHARE[/FOLDER] --user USER | --local DIR   (asks for the NAS password)
@@ -358,6 +361,92 @@ def cmd_ipod_restore(s, a):
     print(json.dumps({"event": "result", "message": msg}) if a.events else msg, flush=True)
 
 
+# ------------------------------------------------------------------ RockWheel
+
+def _rw_status_text(st):
+    on = {"rockwheel": f"RockWheel {st['version'] or '?'}" + (" (your own build)" if st["custom"] else ""),
+          "rockbox": f"Rockbox {st['version'] or ''}".rstrip(),
+          "apple": "Apple's firmware (no .rockbox folder)"}[st["state"]]
+    lines = [f"On it:      {on}"]
+    if not st["supported"]:
+        lines.append(f"            {st['why']}")
+    if st["unfinished"]:
+        lines.append(f"Unfinished: an install of {st['unfinished']['to']} didn't finish: "
+                     "`music-sync rockwheel install` finishes it")
+    if st["latest"]:
+        lines.append(f"Latest:     RockWheel {st['latest']}" + (" (newer)" if st["newer"] else ""))
+    else:
+        lines.append("Latest:     unknown (GitHub couldn't be reached)")
+    return "\n".join(lines)
+
+
+def cmd_rockwheel(s, a):
+    from . import paths
+    from .rockwheel import RockWheelError, jobs, release, source
+    p = _open_ipod(s, a)
+    vol, events = p.volume, a.events
+    cache = paths.cache_dir()
+
+    def emit(ev):
+        if events:
+            emit_json(ev)
+        elif ev["event"] in ("phase", "password"):
+            print(ev["text"] + ("" if ev["event"] == "password" else " …"), flush=True)
+        elif ev["event"] == "progress" and ev.get("total"):
+            step = max(1, ev["total"] // 10)
+            if ev["done"] // step != emit.last.get(ev["phase"], -1):
+                emit.last[ev["phase"]] = ev["done"] // step
+                print(f"  {ev['phase']}: {100 * ev['done'] // ev['total']}%", flush=True)
+    emit.last = {}
+
+    try:
+        latest = release.latest(cache)
+        st = jobs.status(vol.mountpoint, latest=latest)
+        if a.action == "status":
+            if events:
+                emit_json({"event": "result", "status": st})
+            else:
+                print(_rw_status_text(st))
+            return
+        stop_handlers()
+        if events:
+            listen_for_stop()
+        if a.action == "uninstall":
+            if not (a.yes or events or a.dry_run):
+                print("This takes RockWheel's bootloader off, so the iPod starts Apple's firmware"
+                      + (", and deletes the .rockbox folder." if a.delete_files else "."))
+                if input("Go ahead? [y/N] ").strip().lower() not in ("y", "yes"):
+                    print("Nothing was changed.")
+                    return
+            out = jobs.uninstall(vol, delete_files=a.delete_files, emit=emit, dry_run=a.dry_run,
+                                 eject=not a.no_eject)
+        else:
+            if a.file:
+                files = source.from_path(os.path.expanduser(a.file))
+            else:
+                tag = a.tag or (latest.tag if latest else None)
+                if not tag:
+                    raise RockWheelError("download", "Couldn't find RockWheel's latest release (is the computer "
+                                                     "online?). Nothing was changed.")
+                emit({"event": "phase", "phase": "download", "text": f"Getting RockWheel {tag}"})
+                files = release.download(tag, cache, progress=lambda name, n: emit(
+                    {"event": "progress", "phase": "download", "done": n, "total": 0, "file": name}))
+            if files.bootloader is None and st["state"] != "rockwheel":
+                if not latest:
+                    raise RockWheelError("download", "This iPod needs RockWheel's bootloader, from RockWheel's "
+                                                     "latest release, and GitHub couldn't be reached. Nothing was "
+                                                     "changed.")
+                files = dataclasses.replace(files, bootloader=release.bootloader(latest.tag, cache))
+            out = jobs.install(vol, files, games=a.games, stop=context.STOP, emit=emit, dry_run=a.dry_run,
+                               eject=not a.no_eject)
+    except RockWheelError as e:
+        _events_or_fail(a, str(e))
+    if events:
+        emit_json({"event": "result", **out})
+    else:
+        print(out["message"])
+
+
 def cmd_playlist_test(s, a):
     open_player(s, a.player)
     try:
@@ -601,6 +690,20 @@ def main(argv=None):
         x = sub.add_parser(name)
         x.add_argument("player", nargs="?")
         x.set_defaults(fn=fn)
+    x = sub.add_parser("rockwheel", help="RockWheel on an iPod Video: status, install or update, uninstall")
+    x.add_argument("action", choices=("status", "install", "uninstall"))
+    x.add_argument("player", nargs="?")
+    y = x.add_mutually_exclusive_group()
+    y.add_argument("--file", metavar="PATH", help="install: your own build (a rockbox.zip, or a folder with one)")
+    y.add_argument("--tag", help="install: this release (like v2.2.1) instead of the latest")
+    x.add_argument("--games", choices=("keep", "add", "remove"), default="keep",
+                   help="install: the extra games (keep: as they are)")
+    x.add_argument("--delete-files", action="store_true", help="uninstall: delete the .rockbox folder too")
+    x.add_argument("--dry-run", action="store_true", help="say what it would do; change nothing")
+    x.add_argument("--no-eject", action="store_true", help="don't eject the iPod at the end")
+    x.add_argument("--yes", action="store_true", help="uninstall: don't ask first")
+    x.add_argument("--events", action="store_true", help="report as JSON lines (for the app)")
+    x.set_defaults(fn=cmd_rockwheel)
     x = sub.add_parser("ipod-check", help="check an iPod: database, files and cover art (changes nothing)")
     x.add_argument("player", nargs="?")
     x.add_argument("--no-pictures", action="store_true", help="don't read every picture (quicker)")
