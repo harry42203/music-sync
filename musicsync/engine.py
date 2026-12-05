@@ -49,7 +49,7 @@ class SyncError(Exception):
     """A problem that stops a sync before it starts, explained in plain words."""
 
 
-def configure(prof, mountpoint, lib, jellyfin_cfg=None, jobs=0):
+def configure(prof, mountpoint, lib, jellyfin_cfg=None, jobs=0, harmonie_cfg=None):
     """Point the sync at one player, from a library (library.Folder or
     library.Share)."""
     C.prof = prof.effective()
@@ -59,6 +59,7 @@ def configure(prof, mountpoint, lib, jellyfin_cfg=None, jobs=0):
     C.stage = os.path.join(paths.cache_dir(), "stage", prof.id)
     C.cover_dir = C.stage + "-covers"
     C.jellyfin = jellyfin_cfg
+    C.harmonie = harmonie_cfg
     C.jobs = jobs if jobs and jobs > 0 else (os.cpu_count() or 4)
     C.rockbox = profiles.has_rockbox(mountpoint)
     C.rockwheel = profiles.rockwheel_version(mountpoint) if C.rockbox else ""

@@ -85,7 +85,7 @@ def open_player(s, name):
     prof = ready(p)
     settings_mod.remember_player(s, prof, p.volume)
     engine.configure(prof, p.volume.mountpoint, library.open_library(s), settings_mod.jellyfin(),
-                     s.job_count())
+                     s.job_count(), harmonie_cfg=settings_mod.harmonie())
     return p
 
 
@@ -260,7 +260,7 @@ def trial_preview(s, a):
     if a.preset:
         prof = dataclasses.replace(profiles.new_profile(prof.name, a.preset), id=prof.id)
     engine.configure(prof, vol.mountpoint, library.open_library(s), settings_mod.jellyfin(),
-                     s.job_count())
+                     s.job_count(), harmonie_cfg=settings_mod.harmonie())
     if a.skip_list:
         with open(os.path.expanduser(a.skip_list), encoding="utf-8-sig") as f:
             context.C.skip_override = skiplist.parse_patterns(f.read())

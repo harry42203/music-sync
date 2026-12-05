@@ -14,6 +14,7 @@ class _Context:
     stage = None         # working folder for conversions
     cover_dir = None     # album covers made for this sync
     jellyfin = None      # Jellyfin connection settings, or None
+    harmonie = None      # harmonie connection settings, or None
     jobs = 4             # conversions at once
     lock = None
     rockbox = False      # Rockbox is installed on the player

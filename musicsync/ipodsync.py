@@ -23,7 +23,7 @@ import random
 import shutil
 import string
 
-from . import (backups, engine, genres, gpod, ipodcheck, jellyfin as jf, media, mp3info, paths, plays, podcasts, room,
+from . import (backups, engine, genres, gpod, instantmix, ipodcheck, jellyfin as jf, media, mp3info, paths, plays, podcasts, room,
                runner, skiplist, suggest, system)
 from .context import C, HANGUP, STOP
 from .gpod import FIVE_STARS, ITUNESDB, SPL, GpodError, IpodDB
@@ -602,6 +602,14 @@ def finish(p):
     if plays.clear_rockbox_log(p.rb_log):
         state["log"] = None
         save_state(state)
+
+    # RockWheel's Instant Mix file, for the songs now on the iPod (after the
+    # database: it names the songs as the database has them)
+    try:
+        instantmix.write(p, on_ipod)
+    except Exception as e:  # noqa: BLE001 — the music is done: say so and finish as usual
+        p.notes.append(("warn", f"couldn't write Instant Mix: {e} (details in {engine.error_log()})"))
+        engine.log_error()
 
     # Rockbox's copies of the playlists, if it's installed (not New Lyrics:
     # it's for checking the lyrics on Apple's Now Playing screen; not for

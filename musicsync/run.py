@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from . import engine, media, podcasts, room, system
+from . import engine, instantmix, media, podcasts, room, system
 from .context import ANSWERS, C, HANGUP, STOP
 from .runner import Runner, count_jobs, human
 
@@ -228,6 +228,9 @@ def _sync(mode, emit):
         emit(preview_event(p))
         _close_ipod(p)
         return 0
+    # the library's sound from harmonie, while the music is copied (see
+    # instantmix.py): used at the end, for Instant Mix and the mixes
+    p.harmonie = instantmix.start(C.harmonie)
     if getattr(p, "room", None) is not None and not p.room.fits:
         # It won't all fit: sync what fits, or nothing (see room.py)
         choice = C.prof.when_full
