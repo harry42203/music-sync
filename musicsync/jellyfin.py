@@ -192,6 +192,52 @@ def set_favourite(cfg, uid, item, fav):
          f"/Users/{uid}/FavoriteItems/{item}", userId=uid)
 
 
+def _json(cfg, method, path, body=None, **params):
+    """A request with a JSON body, and its JSON answer if it has one"""
+    data = json.dumps(body).encode("utf-8") if body is not None else (b"" if method == "POST" else None)
+    headers = {"Authorization": _auth(cfg), "Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(_url(cfg["url"], path, params), data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else None
+
+
+def create_playlist(cfg, uid, name, ids):
+    """A new playlist of the user's, of audio, holding ids; its id"""
+    made = _json(cfg, "POST", "/Playlists", {"Name": name, "Ids": list(ids), "UserId": uid, "MediaType": "Audio"})
+    return made["Id"]
+
+
+def playlist_exists(cfg, uid, pid):
+    try:
+        get(cfg, f"/Playlists/{pid}/Items", userId=uid, Limit=0)
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 404):
+            return False
+        raise
+
+
+def set_playlist_items(cfg, uid, pid, ids):
+    """The playlist to hold exactly ids, in their order"""
+    entries = [it["PlaylistItemId"] for it in
+               get(cfg, f"/Playlists/{pid}/Items", userId=uid).get("Items", []) if it.get("PlaylistItemId")]
+    for i in range(0, len(entries), 100):
+        _json(cfg, "DELETE", f"/Playlists/{pid}/Items", entryIds=",".join(entries[i:i + 100]))
+    for i in range(0, len(ids), 100):
+        _json(cfg, "POST", f"/Playlists/{pid}/Items", ids=",".join(ids[i:i + 100]), userId=uid)
+
+
+def delete_item(cfg, item):
+    try:
+        _json(cfg, "DELETE", f"/Items/{item}")
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+
+
 def test(cfg):
     """For the settings page: (ok, message)."""
     try:

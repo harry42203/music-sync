@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from . import engine, instantmix, media, podcasts, room, system
+from . import engine, instantmix, media, mixes, podcasts, room, sounds, system
 from .context import ANSWERS, C, HANGUP, STOP
 from .runner import Runner, count_jobs, human
 
@@ -203,6 +203,28 @@ def finish_with_progress(p, emit):
         emit({"event": "finishing", "stage": p.stage, "pending": system.pending_writes()})
 
 
+def personal_mixes(p):
+    """The Personal Mixes in Jellyfin, made again if this week's aren't yet
+    (mixes.py), with harmonie and Jellyfin both set up"""
+    if not (C.jellyfin and C.harmonie) or STOP.is_set() or HANGUP.is_set():
+        return
+    if not instantmix.settle(p):
+        return
+    p.stage = "Making the Personal Mixes"
+    snd = None
+    try:
+        snd = sounds.open_sounds()
+        made = mixes.update(C.jellyfin, snd, time.time())
+        if made:
+            p.notes.append(("info", f"made this week's Personal Mixes in Jellyfin: {', '.join(made)}."))
+    except Exception as e:  # noqa: BLE001 — the sync is done: say so
+        p.notes.append(("warn", f"couldn't make the Personal Mixes: {getattr(e, 'reason', None) or e}"))
+        engine.log_error()
+    finally:
+        if snd:
+            snd.close()
+
+
 def sync(mode, emit):
     """One sync (mode "sync" or "rebuild") or preview ("preview"). Returns
     the exit status: 0 finished, 1 something failed or it stopped early,
@@ -293,6 +315,7 @@ def _sync(mode, emit):
         return 1
     emit({"event": "phase", "phase": "finishing"})
     finish_with_progress(p, emit)
+    personal_mixes(p)
     elapsed = time.monotonic() - started
     phase = "stopped" if stopped else "finished"
     engine.save_last_sync(p, r, stopped=stopped)

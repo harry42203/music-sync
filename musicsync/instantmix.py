@@ -238,6 +238,9 @@ def settle(p):
     u = getattr(p, "harmonie", None)
     if u is None:
         return False
+    if getattr(u, "settled", False):
+        return os.path.exists(sounds_mod.path())
+    u.settled = True
     # a short sync leaves it little time: it goes on a while, then stops
     # where it is (all it got so far is kept)
     u.join(WAIT_AT_END)

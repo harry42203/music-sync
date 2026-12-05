@@ -18,6 +18,7 @@ terminal.
   music-sync source --nas //HOST/SHARE[/FOLDER] --user USER | --local DIR   (asks for the NAS password)
   music-sync jellyfin [--local URL] [--remote URL] [--user USER] [--test] [--forget]
   music-sync harmonie [--local URL] [--remote URL] [--test] [--forget]
+  music-sync mixes [--now]
   music-sync skip [PLAYER] [--paste FILE|-] [--all-players] [--replace]
   music-sync podcasts list|add|remove [FEED] [--player P] [--keep N] [--latest-only|--all-new]
                                                                     a player's podcasts
@@ -37,8 +38,8 @@ import threading
 import time
 import typing
 
-from . import (context, devices, engine, harmonie, jellyfin as jf, library, podcasts, profile as profiles, run,
-               settings as settings_mod, skiplist, system, transfer)
+from . import (context, devices, engine, harmonie, jellyfin as jf, library, mixes, podcasts, profile as profiles,
+               run, settings as settings_mod, skiplist, sounds, system, transfer)
 from .runner import human
 
 
@@ -438,6 +439,34 @@ def cmd_harmonie(s, a):
         print(msg)
 
 
+def cmd_mixes(s, a):
+    """The Personal Mixes: made now, or said when they were"""
+    jcfg, hcfg = settings_mod.jellyfin(), settings_mod.harmonie()
+    if not (jcfg and hcfg):
+        fail("the Personal Mixes need Jellyfin and harmonie set up (music-sync jellyfin, music-sync harmonie).")
+    snd = sounds.open_sounds()
+    try:
+        if a.now:
+            try:
+                c = harmonie.connect(hcfg)
+                print("Asking harmonie for what's new…")
+                _, waiting = snd.refresh(c, seconds=600)
+                if waiting:
+                    print(f"{waiting:,} song(s) still to be compared: they'll come at the next sync.")
+            except (harmonie.HarmonieError, OSError, ValueError) as e:
+                print(f"couldn't reach harmonie ({getattr(e, 'reason', None) or e}): using what's known.")
+            made = mixes.update(jcfg, snd, time.time(), force=True)
+            print("Made: " + (", ".join(made) if made else "none (no listening in Jellyfin yet)"))
+        else:
+            st = mixes.load_state()
+            if st.get("playlists"):
+                print(f"Personal Mixes ({st.get('week')}): " + ", ".join(st["playlists"]))
+            else:
+                print("No Personal Mixes yet: they're made at the first sync of each week, or with --now.")
+    finally:
+        snd.close()
+
+
 def cmd_jellyfin(s, a):
     local, remote, user, has_key = settings_mod.jellyfin_fields()
     if a.forget:
@@ -659,6 +688,9 @@ def main(argv=None):
     x.add_argument("--test", action="store_true")
     x.add_argument("--forget", action="store_true")
     x.set_defaults(fn=cmd_harmonie)
+    x = sub.add_parser("mixes", help="the Personal Mixes in Jellyfin")
+    x.add_argument("--now", action="store_true", help="make them again now")
+    x.set_defaults(fn=cmd_mixes)
     x = sub.add_parser("skip")
     x.add_argument("player", nargs="?")
     x.add_argument("--paste", metavar="FILE", help="add the patterns from a file (- to paste them in)")
