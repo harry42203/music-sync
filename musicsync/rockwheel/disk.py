@@ -124,6 +124,10 @@ class Disk:
         return json.loads(r.stdout)
 
     def read(self, offset, length):
+        """Bytes from the disk itself: the computer's cache of the range is
+        dropped first (what the helper wrote is flushed, so it can be), so a
+        read-back reads what reached the iPod."""
+        os.posix_fadvise(self.fd, offset, length, os.POSIX_FADV_DONTNEED)
         out, done = bytearray(), 0
         while done < length:
             chunk = os.pread(self.fd, min(8 << 20, length - done), offset + done)
@@ -234,13 +238,22 @@ def check_for_install(info):
                                              "iTunes (which puts 1.3 on it), then install. Nothing was changed.")
 
 
+def _info_or_none(d):
+    try:
+        return d.info()
+    except RockWheelError:
+        return None
+
+
 def _check_after(d, before, backup, ok, what):
-    """After a write: ok(info) or the backup goes back."""
-    after = d.info()
-    if ok(after):
+    """After a write (finished or failed): ok(info) or the backup goes back,
+    as it does when the disk doesn't even read as an iPod's any more."""
+    after = _info_or_none(d)
+    if after is not None and ok(after):
         return
     d.restore(backup)
-    if not _same_disk(d.info(), before):
+    again = _info_or_none(d)
+    if again is None or not _same_disk(again, before):
         raise RockWheelError("restore", "The iPod's firmware partition didn't come back as it was. Restore the "
                                         "iPod in iTunes.", changed=True)
     raise RockWheelError("bootloader-mismatch", f"{what} didn't read back right, so the iPod's firmware was put "

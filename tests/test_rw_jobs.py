@@ -206,3 +206,20 @@ def test_bootloader_only_download(tmp_path, boot):
     assert path.read_bytes() == boot.read_bytes()
     net.calls.clear()
     assert release.bootloader("v2.2.1", tmp_path / "cache", net=net) == path and net.calls == []
+
+
+def test_mount_again_retries(monkeypatch):
+    """After the bootloader's write the system rereads the disk's partitions,
+    so mounting again can fail for a moment."""
+    tries = []
+
+    def flaky(vol):
+        tries.append(1)
+        if len(tries) < 3:
+            raise OSError("not a filesystem yet")
+        vol.mountpoint = "/run/media/x/IPOD"
+        return vol.mountpoint
+    monkeypatch.setattr(system, "mount", flaky)
+    monkeypatch.setattr(jobs, "MOUNT_WAIT", 0.0)
+    vol = system.Volume(device="/dev/sdz2")
+    assert jobs._mount(vol) == "/run/media/x/IPOD" and len(tries) == 3

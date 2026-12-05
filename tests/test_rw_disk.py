@@ -163,3 +163,44 @@ def test_whole_disk_found():
     }
     assert disk.whole_disk(objects, "/d/ipod") == "/b/sdb"
     assert disk.whole_disk(objects, "/d/none") is None
+
+
+def wrecking(tmp_path, helper):
+    """A helper whose add-bootloader writes junk over the firmware's
+    directory and fails, leaving a disk that doesn't read as an iPod's."""
+    script = tmp_path / "wrecking-helper"
+    script.write_text(f"""#!{sys.executable}
+import os, subprocess, sys
+fd = int(sys.argv[2])
+if sys.argv[3] == "add-bootloader":
+    os.pwrite(fd, b"junk" * 1024, {ipodimage.FW_START * 512})
+    os.fsync(fd)
+    sys.exit(3)
+sys.exit(subprocess.run([{helper!r}] + sys.argv[1:], pass_fds=(fd,)).returncode)
+""")
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+def test_failed_write_unreadable_restored(tmp_path, helper, boot, monkeypatch):
+    img = ipodimage.make(tmp_path / "a.img")
+    before = read(img)
+    monkeypatch.setenv("MUSICSYNC_IPODPATCHER", str(wrecking(tmp_path, helper)))
+    with opened(img) as d, pytest.raises(RockWheelError) as e:
+        disk.write_bootloader(d, boot, tmp_path / "b", "S")
+    assert e.value.code == "bootloader-mismatch" and not e.value.changed
+    assert read(img) == before
+
+
+def test_read_back_drops_the_cache(tmp_path, helper, boot, monkeypatch):
+    """The bootloader's bytes are read from the disk, not from the
+    computer's cache of what the helper wrote."""
+    img = ipodimage.make(tmp_path / "a.img")
+    dropped = []
+    real = os.posix_fadvise
+    monkeypatch.setattr(os, "posix_fadvise", lambda fd, off, n, how: dropped.append(how) or real(fd, off, n, how))
+    with opened(img) as d:
+        disk.write_bootloader(d, boot, tmp_path / "b", "S")
+        dropped.clear()
+        d.payload_sha(d.info())
+    assert os.POSIX_FADV_DONTNEED in dropped

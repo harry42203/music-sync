@@ -21,6 +21,7 @@ emit(event) gets dicts, as `music-sync rockwheel --events` prints them:
 import contextlib
 import os
 import shutil
+import time
 from pathlib import Path
 
 from .. import paths, profile as profiles, system
@@ -42,12 +43,21 @@ def _unmount(vol):
         raise RockWheelError("busy", f"{msg} Nothing was changed.")
 
 
+MOUNT_TRIES, MOUNT_WAIT = 10, 1.0
+
+
 def _mount(vol):
-    try:
-        return system.mount(vol)
-    except OSError as e:
-        raise RockWheelError("mount", f"The iPod's volume didn't mount again ({e}). Unplug it and plug it in "
-                                      "again.", changed=True) from None
+    """Mount the volume again. Writing the disk makes the system reread its
+    partitions as it's closed, so the first tries can fail for a moment."""
+    for attempt in range(MOUNT_TRIES):
+        try:
+            return system.mount(vol)
+        except OSError as e:
+            if attempt == MOUNT_TRIES - 1:
+                raise RockWheelError("mount", f"The iPod's volume didn't mount again ({e}). Unplug it and plug "
+                                              "it in again.", changed=True) from None
+            time.sleep(MOUNT_WAIT)
+    return vol.mountpoint
 
 
 def _eject(vol):
