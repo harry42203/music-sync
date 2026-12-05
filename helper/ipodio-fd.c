@@ -104,6 +104,12 @@ int ipod_open(struct ipod_t* ipod, int silent)
         return -1;
     }
     ipod->dh = ipodio_fd;
+    /* ipodpatcher reads the partition table without seeking, as from a
+       fresh open; the descriptor is shared with the app, so start there */
+    if (lseek(ipod->dh, 0, SEEK_SET) < 0) {
+        if (!silent) perror("[ERR]  Seeking to the start of the disk failed");
+        return -1;
+    }
     snprintf(ipod->diskname, sizeof(ipod->diskname), "(descriptor %d)", ipodio_fd);
 
     if (ioctl(ipod->dh, BLKSSZGET, &ipod->sector_size) < 0) {

@@ -90,3 +90,17 @@ def bootloader(path, *, payload_len=51988, model=b"ipvd", modelnum=5, seed=7):
     with open(path, "wb") as f:
         f.write(head + payload)
     return path
+
+
+def osos_bytes(path):
+    """Apple's firmware image (the directory's osos entry) as the image holds it now."""
+    with open(path, "rb") as f:
+        img = f.read()
+    fw = FW_START * SECTOR
+    d = fw + struct.unpack_from("<I", img, fw + 0x104)[0] + 0x200
+    for i in range(8):
+        e = d + 40 * i
+        if img[e:e + 4] == b"!ATA" and img[e + 4:e + 8] == b"soso":
+            dev, length = struct.unpack_from("<II", img, e + 12)
+            return img[fw + SECTOR + dev:fw + SECTOR + dev + length]
+    raise ValueError("no osos image")

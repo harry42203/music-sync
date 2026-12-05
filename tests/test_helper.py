@@ -101,3 +101,17 @@ def test_read_only_fd_refused(helper_bins, tmp_path):
     finally:
         os.close(fd)
     assert r.returncode == 3
+
+
+def test_info_with_descriptor_moved(helper_bins, tmp_path):
+    """The descriptor is shared with the app: wherever its offset was left,
+    the helper reads the disk from the start, as a fresh open would."""
+    helper, _ = helper_bins
+    img = ipodimage.make(tmp_path / "a.img")
+    fd = os.open(img, os.O_RDWR)
+    try:
+        os.lseek(fd, 12345, os.SEEK_SET)
+        r = subprocess.run([helper, "--fd", str(fd), "info"], pass_fds=(fd,), capture_output=True, text=True)
+    finally:
+        os.close(fd)
+    assert r.returncode == 0, r.stderr
