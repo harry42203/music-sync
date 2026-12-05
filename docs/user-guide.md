@@ -326,8 +326,38 @@ Each list can be opened in full. **Sync Now** starts the sync from there. You ca
   - `.lrc` files go on when "Lyrics files for Rockbox" is on;
   - the sync reminds you to update Rockbox's database afterwards.
   - Turning on **Settings → General Settings → Database → Auto Update** in Rockbox makes that automatic.
-- **RockWheel** (a Rockbox build for the iPod video that plays from Apple's database) is recognised too, and shown on the player's page. It records plays and ratings in Apple's own files, so Music Sync doesn't read its log (that would count plays twice), doesn't write Rockbox playlist copies (it shows Apple's), and doesn't ask you to update a database (it updates itself). See [rockwheel-tracking.md](rockwheel-tracking.md).
+- **RockWheel** (a Rockbox build for the iPod video that plays from Apple's database) is recognised too, and shown on the player's page, which can also install, update and remove it (below). It records plays and ratings in Apple's own files, so Music Sync doesn't read its log (that would count plays twice), doesn't write Rockbox playlist copies (it shows Apple's), and doesn't ask you to update a database (it updates itself). See [rockwheel-tracking.md](rockwheel-tracking.md).
 - In Rockbox, browse with **Database:** the Files view shows Apple's scrambled file names. The [Rockbox setup checklist](notes/ipod-rockbox-setup-checklist.md) has the recommended settings.
+
+### Installing and updating RockWheel
+
+An iPod Video's page has a **RockWheel** card. It shows what's on the iPod: RockWheel and its version (or "your own build"), Rockbox, or Apple's firmware only. It also shows the latest release from GitHub, and says when a newer one is out. It's only on iPod players that are a Video (5th or 5.5th generation), known from Rockbox's `rockbox-info.txt` or, with Apple's firmware, from the iPod's USB id. A fresh iPod is added as a player first (Add a player, as an iPod), then installed from its page.
+
+| Button | What it does |
+|---|---|
+| **Update to RockWheel x.y.z** | Copies the newer release over the one on the iPod. Its settings, themes and library files stay. No password. |
+| **Reinstall RockWheel x.y.z** | Copies the release again and checks every file: puts right a damaged one. |
+| **Install RockWheel x.y.z** | On an iPod with Apple's firmware, or with Rockbox. See *A first install* below. |
+| **Install from a File…** | Your own build: its `rockbox.zip` (from `make zip`). It's checked as a RockWheel build for the iPod Video before anything is written. |
+| **Finish Installing RockWheel x** | Shown when an install or update was cut off (the cable came out, the computer slept). It copies the rest and checks it. One from your own build asks for the same file again. |
+| **Uninstall RockWheel…** | Takes the bootloader off, so the iPod starts Apple's firmware. Optionally deletes the `.rockbox` folder too. Your music stays. |
+
+The dialog says what it will do. You choose whether to keep the extra Rockbox games as they are, put them on or take them off. Then it shows each step with its progress, and can stop safely between files; a stopped install shows Finish next time. At the end the iPod is ejected, and it starts the new version when you unplug it.
+
+**How the copy is made.** It's the way RockWheel's own app makes it, with the same names on the iPod, so either can finish what the other started:
+- releases are downloaded by their exact version and checked against the release's checksums;
+- the zip is checked before anything is written (every file under `.rockbox`, safe names, built for the iPod Video);
+- the room is checked;
+- each file is written under a temporary name and then renamed, with `rockbox.ipod` last, and a mark (`.rockbox/.install-incomplete`) stays until the end;
+- every file is read back from the iPod (not from the computer's memory of it) and compared with the release. A file that differs is written once more; still wrong stops with an error.
+
+**A first install** (Apple's firmware only, or Rockbox) also needs RockWheel's bootloader on the iPod's disk, beside Apple's firmware.
+1. Your system asks for your password, so Music Sync can open the iPod's disk. The system's own dialog asks; Music Sync never sees the password.
+2. It checks the iPod is a Windows-formatted iPod Video with Apple's firmware 1.3 or later. A Mac-formatted iPod, or one with older firmware, is refused with what to do (restore it in iTunes on Windows).
+3. If a bootloader is there already (as with Rockbox), it's kept. If not, a copy of the iPod's whole firmware area is saved on the computer first, then the bootloader is written with ipodpatcher's own code (the tool Rockbox Utility and RockWheel's script use) and read back. If it doesn't read back right, the copy is written back and nothing has changed.
+4. Then the files are copied as above. With Rockbox, its `.rockbox` folder is kept as `.rockbox-old-<date>`.
+
+Your own build doesn't come with the bootloader, so a first install from a file takes it from RockWheel's latest release (the computer has to be online for that). Apple's firmware stays on the iPod: hold Menu while it starts to use it.
 
 ---
 

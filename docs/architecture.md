@@ -47,6 +47,8 @@ How Music Sync is put together, for working on it. The design history (why each 
 | `genres.py` | One genre per track on the iPod |
 | `backups.py` | iPod database back-ups and restore |
 | `ipodcheck.py` | Check iPod (read only), including the ArtworkDB and `.ithmb` parsing |
+| `rockwheel/` | RockWheel on an iPod Video (0.6.0): `version` and `archive` (what may be written from a zip), `release` (GitHub: the latest release, files by exact tag, checked against SHA256SUMS) and `source` (one's own build; the known bootloaders), `install` (room, the mark, temporary names and renames, the uncached read-back check), `disk` (UDisks' OpenDevice; the helper; firmware backup, write, read-back, restore), `jobs` (status, install, uninstall) |
+| `helper/` (C) | `musicsync-ipodpatcher`: ipodpatcher's code from RockWheel 2.2.1 (`helper/ipodpatcher/`, unchanged) with `ipodio-fd.c`, its disk I/O on a descriptor the app passes on (`--fd N`); `info` (JSON), `add-bootloader`, `delete-bootloader` |
 | `jellyfin.py` | Jellyfin's API: connect (local, then remote), playlists, favourites, plays, NormalizationGain, `map_path` |
 | `library.py` | The library: `Folder` and `Share` (SMB via smbprotocol, one request per server at a time), `walk_library`, `head` |
 | `devices.py` | Finding players among the drives; `ready` (mounting a known one) |
@@ -94,6 +96,12 @@ How Music Sync is put together, for working on it. The design history (why each 
 - **A save that fails** on a read-only, full or vanished drive gives `system.save_error`'s plain-words message.
 - **A drive that drops out** (0.5.9): written tracks whose file has gone are left out of the database. A vanished drive (`engine.player_gone`, comparing the folder's filesystem with `C.dest_dev` from the start) gives a plain note, not an error report.
 - **Only Music Sync's own files** on plain players (`files.txt`) and its own tracks and playlists on iPods are ever changed.
+- **RockWheel** (0.6.0), as RockWheel's own app does it:
+  - everything that can refuse (the model, the zip, the room, the bootloader file) refuses before the password or any write;
+  - files go under a temporary name and are renamed, `rockbox.ipod` last, with the mark `.rockbox/.install-incomplete` until the copy is read back past the cache and checked;
+  - the disk is only ever opened through UDisks after the system's password dialog, and only while the volume is unmounted (O_EXCL);
+  - the firmware partition is copied to the computer and checked before the bootloader is written or removed, the disk is read again just before writing, and the bootloader is read back afterwards, with the copy written back if it doesn't match;
+  - the helper does the disk work with ipodpatcher's own code, tested byte for byte against ipodpatcher's own tool.
 
 ## The app
 
@@ -104,12 +112,12 @@ How Music Sync is put together, for working on it. The design history (why each 
 ## The Flatpak
 
 - KDE runtime 6.11 with the PySide6 base app.
-- Bundled and built from source: ffmpeg 7.1 with LAME (a private static copy), libgpod 0.8.3 with libplist 2.6, and jeepney and smbprotocol from pip.
+- Bundled and built from source: ffmpeg 7.1 with LAME (a private static copy), libgpod 0.8.3 with libplist 2.6, jeepney and smbprotocol from pip, and the RockWheel helper (`helper/`, built with make in the music-sync module).
 - **Permissions:**
   - network, for the NAS and Jellyfin;
   - `/run/media` and `/media`, for players;
   - `xdg-music` and `/mnt` read-only, for the library;
-  - UDisks on the system bus;
+  - UDisks on the system bus (which also lets the system open an iPod's disk for RockWheel's bootloader, after its password dialog);
   - the tray.
 - Other music folders come in through the file-chooser portal. Start at login goes through the Background portal.
 

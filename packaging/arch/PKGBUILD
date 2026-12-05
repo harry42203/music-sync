@@ -1,10 +1,10 @@
 # Music Sync as a native Arch package, built from this source folder.
 # (The Flatpak in packaging/flatpak is the main way to install it.)
 pkgname=music-sync
-pkgver=0.5.9
+pkgver=0.6.0
 pkgrel=1
 pkgdesc="Keep music players in sync with your music library (KDE app and command line)"
-arch=(any)
+arch=(x86_64 aarch64)   # (the RockWheel bootloader helper is compiled)
 license=(GPL-3.0-or-later)
 depends=(
   python
@@ -23,18 +23,21 @@ sha256sums=(SKIP SKIP)
 prepare() {
   rm -rf "$srcdir/$pkgname"
   mkdir -p "$srcdir/$pkgname"
-  cp -r "$startdir/../../musicsync" "$startdir/../../pyproject.toml" "$startdir/../../README.md" "$srcdir/$pkgname/"
+  cp -r "$startdir/../../musicsync" "$startdir/../../helper" "$startdir/../../pyproject.toml" "$startdir/../../README.md" "$srcdir/$pkgname/"
+  rm -f "$srcdir/$pkgname/helper/musicsync-ipodpatcher" "$srcdir/$pkgname/helper/ipodpatcher-ref"
   find "$srcdir/$pkgname" -name __pycache__ -prune -exec rm -rf {} +
 }
 
 build() {
   cd "$srcdir/$pkgname"
   python -m build --wheel --no-isolation
+  make -C helper musicsync-ipodpatcher
 }
 
 package() {
   cd "$srcdir/$pkgname"
   python -m installer --destdir="$pkgdir" dist/*.whl
+  make -C helper install DESTDIR="$pkgdir" PREFIX=/usr
   install -Dm644 "$srcdir/com.ballycon.MusicSync.desktop" -t "$pkgdir/usr/share/applications"
   install -Dm644 "$srcdir/com.ballycon.MusicSync.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
   # (Starting at login is the app's own setting: it writes ~/.config/autostart/com.ballycon.MusicSync.desktop)

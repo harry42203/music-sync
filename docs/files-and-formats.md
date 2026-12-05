@@ -41,6 +41,7 @@ The music library itself is only ever read.
 | Folder | What |
 |---|---|
 | `ipod-backups/<player id>/<date time>/` | iPod database back-ups: `iTunesDB.gz`, `ipod-state.json`, `podcasts.json` and `info.json` (time, tracks, episodes, size, SHA-1, version). The newest 5 different ones per iPod. Not in exported settings |
+| `rockwheel/firmware/<serial>-<date time>.bin` | A copy of an iPod's whole firmware partition (Apple's firmware, and the bootloader if there was one), made before RockWheel's bootloader is written or taken off. The `.json` beside it says where it came from (offset, size, sector size), its SHA-256, Apple's firmware version and whether a bootloader was there. `<serial>` is the iPod's FireWire ID. Kept until you delete them (each is the size of the firmware partition: about 80 MB). Not in exported settings |
 
 ### Exported settings: `*.musicsync-settings`
 
@@ -58,6 +59,13 @@ Import only accepts Music Sync's own files from it.
 - **The running app's socket and sync locks:** `$XDG_RUNTIME_DIR` (in a Flatpak, `$XDG_RUNTIME_DIR/app/com.ballycon.MusicSync`, shared by every copy of the app and the command line).
 
 ---
+
+### RockWheel's downloads: `~/.cache/music-sync/rockwheel/`
+
+| File or folder | What |
+|---|---|
+| `latest.json` | The latest release's tag, its date and GitHub's ETag, and when it was asked (asked again after an hour) |
+| `<tag>/` | A release's files: `rockbox.zip`, `bootloader-ipodvideo.ipod`, `rockbox-games.zip`, `SHA256SUMS`, `SHA256SUMS-games`, and `verified.json` (each file's checked SHA-256, so a second install, or finishing one, doesn't download them again) |
 
 ## On each player: `.musicsync/`
 
@@ -94,6 +102,18 @@ Written by libgpod; Music Sync never edits them by hand.
 | `Playlists/*.m3u8` | Copies of the playlists for plain Rockbox |
 
 ---
+
+## On iPods: RockWheel's files
+
+Music Sync writes these the way RockWheel's own app does, with the same names, so either can finish what the other started:
+
+| File or folder | What |
+|---|---|
+| `.rockbox/` | RockWheel itself (from `rockbox.zip`), with its settings and library files beside it (kept through updates) |
+| `.rockbox/.install-incomplete` | The mark of an install that hasn't finished: `To:` (the version going on), `From:`, `Tag:`, `Started:`. Removed when the install is checked and done |
+| `*.rw-new` | A file being written; renamed over the old one when it's whole. One left behind is swept at the next install |
+| `.rockbox/no-extra-games` | You chose to leave the extra games off |
+| `.rockbox-old-YYYYMMDD-HHMMSS/` | Another Rockbox's `.rockbox`, moved aside when RockWheel replaced it |
 
 ## Plain players
 

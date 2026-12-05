@@ -56,6 +56,24 @@ echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="05ac", ATTR{idProduct}=="1223", TAG+="u
 sudo udevadm control --reload
 ```
 
+### Installing RockWheel
+
+**"The iPod is Mac-formatted".** RockWheel needs a Windows-formatted (FAT32) iPod. Restore it in iTunes on Windows (that also gives it Apple's firmware 1.3), add it as a player again, then install.
+
+**"Apple's firmware older than 1.3".** Restore it in iTunes, which puts 1.3 on it.
+
+**"The system's password wasn't given".** The install needs the iPod's disk, which the system only hands over after your password, in its own dialog. Install again and give it. Updating RockWheel needs no password.
+
+**"Something else has the iPod's disk open".** Close any Dolphin window showing the iPod, and anything playing from it, then try again.
+
+**An install or update was cut off.** Plug the iPod in again: its page shows **Finish Installing RockWheel x** (or `music-sync rockwheel install` finishes it). Until then the iPod may not start RockWheel; hold Menu while it starts to use Apple's firmware.
+
+**"… still differs from the release after being written twice".** The iPod's storage didn't keep what was written. With an old hard drive, it may be failing (see *Dying hard drives*); with a flash card, try another card.
+
+**"The bootloader didn't read back right".** The iPod's firmware area was put back as it was from the copy on the computer, so nothing changed. Try once more; if it happens again, the iPod's storage may be failing. The copies are in `~/.local/share/music-sync/rockwheel/firmware/`.
+
+**"Music Sync's bootloader helper (musicsync-ipodpatcher) is missing".** Running from a source folder: `make -C helper` and set `MUSICSYNC_IPODPATCHER` (see [building.md](building.md)).
+
 ## Errors
 
 Unexpected errors are recorded with their tracebacks in `errors.log`: `~/.var/app/com.ballycon.MusicSync/cache/music-sync/errors.log` in the Flatpak. Send that file when reporting a problem.

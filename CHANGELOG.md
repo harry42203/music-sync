@@ -4,12 +4,22 @@ What changed in each version of Music Sync, newest first. The same notes are in 
 
 ## Not built yet
 
-Changes designed after 0.5.9 and listed in [docs/server-brief.md §11.22](docs/server-brief.md); not in this code:
+Changes designed after 0.5.9 and listed in [docs/server-brief.md §11.22](docs/server-brief.md); not in this code (0.6.0 added RockWheel only):
 
 - The time left and "done around" only show while a sync is writing (the Stopped card kept showing them).
 - The Room note says when its size is only a rough guess (an estimate that clearly fits isn't checked against the FLAC files' real lengths).
 - "This is an iPod" instead of "This is an iPod (Apple's firmware)", Player settings showing "Rockbox/RockWheel is on it", and presets renamed "iPod classic", "iPod Video, MP3 only" and "iPod (other models)" (Rockbox and RockWheel were always found at each sync; the wording suggested otherwise).
 - Keeping the computer awake during a sync.
+
+## 0.6.0 (2026-12-05)
+
+RockWheel can be installed, updated and taken off from an iPod Video's page (or with `music-sync rockwheel`). It installs the latest release from GitHub, checked against its checksums, or your own build from its `rockbox.zip`.
+- **Updates** copy RockWheel's files the careful way RockWheel's own app does: each under a temporary name, `rockbox.ipod` last, a mark until it's done, and every file read back and checked. An update that's cut off is finished next time.
+- **A first install** also writes the bootloader, with ipodpatcher's own code, after your system asks for your password. A copy of the iPod's firmware area is kept on the computer first, and put back if the bootloader doesn't read back right.
+- **The page says when a newer RockWheel is out.**
+- **The extra games** can be kept, put on or taken off.
+
+A sync no longer starts while Check iPod, a restore or a RockWheel job has the iPod. The project now has a `tests/` folder (pytest).
 
 ## 0.5.9 (2026-11-19)
 

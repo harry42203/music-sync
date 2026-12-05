@@ -36,6 +36,11 @@
     <control>touch</control>
   </supports>
   <releases>
+    <release version="0.6.0" date="2026-12-05">
+      <description>
+        <p>RockWheel can be installed, updated and taken off from an iPod Video's page (or with music-sync rockwheel): the latest release from GitHub, checked against its checksums, or your own build from its rockbox.zip. An update copies RockWheel's files the careful way RockWheel's own app does (each under a temporary name, rockbox.ipod last, a mark until it's done, every file read back and checked), so one that's cut off is finished next time. A first install also writes the bootloader, with ipodpatcher's own code, after your system asks for your password; a copy of the iPod's firmware area is kept on the computer first, and put back if the bootloader doesn't read back right. The page also says when a newer RockWheel is out.</p>
+      </description>
+    </release>
     <release version="0.5.9" date="2026-11-19">
       <description>
         <p>An iPod sync whose drive drops out near the end is handled: tracks written but gone from the iPod by the end are left out of Apple's database (and written again next time) instead of the database not being saved at all, and when the iPod's drive has gone altogether the log says so in plain words rather than with an error report.</p>

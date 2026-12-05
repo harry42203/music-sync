@@ -59,6 +59,15 @@ python -m musicsync.app           # the app
 
 The engine and command line only need Python 3.11+, ffmpeg, libgpod (for iPods), jeepney (for drives) and smbprotocol (for a NAS source). The app also needs PySide6 and KDE's Kirigami and Kirigami Addons.
 
+RockWheel's bootloader needs the helper, built with a C compiler:
+
+```fish
+make -C helper
+set -x MUSICSYNC_IPODPATCHER (pwd)/helper/musicsync-ipodpatcher
+```
+
+(The Flatpak and the Arch package build and install it as `musicsync-ipodpatcher`.)
+
 ## Checks
 
 - **Lint:**
@@ -66,13 +75,23 @@ The engine and command line only need Python 3.11+, ffmpeg, libgpod (for iPods),
   ruff check musicsync
   ```
   The rules are in `pyproject.toml`; it should say "All checks passed!".
-- **Tests:** the test harnesses used during development were kept outside the repository. Rebuilding them as a `tests/` folder is planned; [server-brief.md §14](server-brief.md) lists what they covered:
+- **Tests:** `tests/` covers RockWheel (0.6.0 on). It builds the helper and ipodpatcher's own tool from the same sources and compares them byte for byte on synthetic iPod Video disk images. It also covers a fault at every write of an install, then finishing it. Run it with pytest (and `ruff check musicsync tests`):
+  ```fish
+  python -m pytest tests -q
+  ```
+  To include the tests on a real release's files, download one's files into a folder first:
+  ```fish
+  set -x MUSICSYNC_TEST_RELEASE ~/Downloads/rockwheel-v2.2.1
+  python -m pytest tests -q
+  ```
+  The sync's own test harnesses were kept outside the repository during development; [server-brief.md §14](server-brief.md) lists what they covered:
   - a fake iPod folder with SysInfo, tested with real libgpod;
   - stand-ins for Jellyfin and an SMB server that enforces the credits limit;
   - copies of the real players;
   - suites compared before and after each change.
 
-  Until then, test changes with `preview` and `sync` against a copy of a player, and with `ipod-check`.
+  Until those are rebuilt here, test sync changes with `preview` and `sync` against a copy of a player, and with `ipod-check`.
+- **ipodpatcher's sources** in `helper/ipodpatcher/` are RockWheel's, unchanged. `VENDORED` gives the tag, the commit and each file's SHA-256. To take a newer RockWheel's, copy the same files from its tag, update `VENDORED`, and run the tests.
 
 ## Making a release
 

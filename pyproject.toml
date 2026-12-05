@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "music-sync"
-version = "0.5.9"
+version = "0.6.0"
 description = "Keep music players in sync with a music library: a KDE app and a command line"
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE"]
@@ -18,7 +18,7 @@ music-sync = "musicsync.cli:main"
 music-sync-app = "musicsync.app.main:main"
 
 [tool.setuptools]
-packages = ["musicsync", "musicsync.app", "musicsync.app.qml"]
+packages = ["musicsync", "musicsync.app", "musicsync.app.qml", "musicsync.rockwheel"]
 
 [tool.setuptools.package-data]
 "musicsync.app.qml" = ["*.qml"]

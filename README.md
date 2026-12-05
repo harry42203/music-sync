@@ -44,6 +44,7 @@ The music comes from **a folder or a NAS share** (read only, over SMB, by the ap
 - **Database back-ups** at every sync, with Restore a Back-up.
 - **Check iPod:** database, files, signature and cover art, with what fixes each problem.
 - **Redo Cover Art,** and recovery from drives that drop out or files left cut short.
+- **RockWheel** on the iPod Video: install, update or remove it, from its latest release or your own build. A first install writes the bootloader with ipodpatcher's code, after the system asks for your password. Updates are copied and checked as RockWheel's own app does.
 
 **Podcasts**
 - Search Apple's directory or paste a feed. New episodes are downloaded at each sync, played ones are removed, and unstarted ones leave after 30 days. Or keep only a show's latest episodes.

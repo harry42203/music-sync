@@ -77,6 +77,32 @@ Checks an iPod's database, files, signature and cover art, and says what fixes e
 ### `music-sync ipod-restore PLAYER [BACKUP] [--yes] [--events]`
 Without `BACKUP`, lists the iPod's database back-ups. With it, restores that one (asks first unless `--yes`). Plays since the last sync are lost. The next sync puts back music added since and remakes the cover art.
 
+### `music-sync rockwheel status|install|uninstall [PLAYER] [options]`
+RockWheel on an iPod Video player:
+
+- `status`: what's on it (RockWheel and its version, Rockbox, or Apple's firmware), whether an install didn't finish, and RockWheel's latest release.
+- `install`: updates RockWheel, installs it in place of Rockbox, or puts it on an iPod with Apple's firmware, which writes the bootloader after the system asks for your password. It finishes an install that was cut off. It ends by ejecting the iPod.
+- `uninstall`: takes the bootloader off, so the iPod starts Apple's firmware (asks first unless `--yes` or `--events`).
+
+| Option | |
+|---|---|
+| `--file PATH` | install your own build: a `rockbox.zip`, or a folder with one (a build folder, or a release's files downloaded by hand: its `rockbox-games.zip`, `bootloader-ipodvideo.ipod` and `SHA256SUMS` are used and checked when they're there) |
+| `--tag TAG` | install this release (`v2.2.1`) instead of the latest |
+| `--games keep\|add\|remove` | the extra Rockbox games (default `keep`: update them if they're on the iPod) |
+| `--delete-files` | uninstall: delete the `.rockbox` folder too |
+| `--dry-run` | say what it would do; change nothing (and ask for no password) |
+| `--no-eject` | leave the iPod mounted at the end |
+| `--events` | report as JSON lines (below) |
+
+```fish
+music-sync rockwheel status Video
+music-sync rockwheel install Video
+music-sync rockwheel install Video --file ~/src/rockwheel/build/rockbox.zip --dry-run
+music-sync rockwheel uninstall Video --delete-files
+```
+
+The disk work needs `musicsync-ipodpatcher` (built from `helper/`, installed with the app). From a source folder, `make -C helper` and point `MUSICSYNC_IPODPATCHER` at it.
+
 ---
 
 ## Music source and Jellyfin
@@ -147,7 +173,7 @@ Replaces this computer's settings with an exported file (asks first unless `--ye
 
 ## Events (`--events`)
 
-`sync`, `preview`, `ipod-check` and `ipod-restore` with `--events` print one JSON object per line on stdout. The app reads them; scripts can too. The `event` field says which:
+`sync`, `preview`, `ipod-check`, `ipod-restore` and `rockwheel` with `--events` print one JSON object per line on stdout. The app reads them; scripts can too. The `event` field says which:
 
 | event | When | Main fields |
 |---|---|---|
@@ -160,12 +186,15 @@ Replaces this computer's settings with an exported file (asks first unless `--ye
 | `podcast` | the podcasts stage | `n` of `of`, `episode`, `got`, `size` |
 | `finishing` | finishing steps | `stage`, and `pending`: data still to reach the player |
 | `summary` | at the end | counts, failures, notes, why it stopped, the after-sync hint |
-| `result` | `ipod-check` and `ipod-restore` | `rows` (label, value, problem) or `message` |
+| `result` | `ipod-check`, `ipod-restore` and `rockwheel` | `rows` (label, value, problem), or `message`; `rockwheel status`: `status`; `rockwheel install`: `message`, `bootloader` (`not needed`, `there`, `written`), `moved_aside`, `rewritten`, `ejected` |
+| `phase` (`rockwheel`) | each step | `phase`: `download`, `disk`, `bootloader`, `copy`, `remove`, `eject`; `text` |
+| `password` (`rockwheel`) | just before the system's password dialog | `text` |
+| `progress` (`rockwheel`) | downloading, copying, checking | `phase`: `download`, `copy`, `check`; `done`, `total` (bytes; 0 when unknown), `file` |
 | `error` | it couldn't sync | `message`, in plain words |
 | `ejected` | after ejecting | `ok`, `message` |
 
 **Control words on stdin** (one per line):
-- `stop`: stop safely.
+- `stop`: stop safely (`rockwheel`: between files; running it again finishes it).
 - `hangup`: the app went away; stop safely.
 - `fit` / `nofit`: the answer to `wontfit`.
 

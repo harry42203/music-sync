@@ -736,6 +736,7 @@ Every item here must work in the new version. "Player" means any of the user's p
   - `.lrc` files still written when on;
   - notes say "RockWheel 2.0.0 is on this iPod: …", and plays "on the iPod".
   - The player page shows "RockWheel x is on this player"; Check iPod has a RockWheel row.
+- **Installing, updating and removing RockWheel** (0.6.0): see 11.23.
 - **Keeping up with RockWheel** (the user: "keep on top of the releases and keep maximum support"):
   - Project: `github.com/ssarkisy/RockWheel`. Last checked: **v2.0.1** (power-off changes only; detection unchanged). Test builds `v2.0.2-test1…3` were for libraries over 32,000 songs, which the user doesn't need.
   - GitHub's releases page can be stale, so read the tags and commits from a shallow clone: `git ls-remote --tags`.
@@ -884,6 +885,27 @@ As in 6.7. `music-sync --help` documents every command. Each long job takes `--e
    - the presets are renamed **"iPod classic"**, **"iPod Video, MP3 only"** and **"iPod (other models)"** (keys unchanged);
    - the CLI says "isn't set up as an iPod".
 4. **Keep the PC awake during a sync** (offered after 0.5.9; now the connector's job, 7.1 item 6).
+
+### 11.23 RockWheel: install, update, finish, uninstall (0.6.0)
+
+Built in the KDE app in 0.6.0 (`musicsync/rockwheel/`, `helper/`, the design in `docs/superpowers/specs/2026-12-05-rockwheel-design.md`). The user: "i dont want 2 ipod management apps", so Music Sync does what RockWheel's own app does for his iPods. Keep every part of it:
+
+- **What's on an iPod Video:** RockWheel and its version (or "your own build"), Rockbox, or Apple's firmware; whether an install didn't finish; the latest release (GitHub API `releases/latest`, kept an hour) and whether it's newer. iPod Video only (`Target: ipodvideo`, or USB `05ac:1209` with Apple's firmware). The photo and the classic are refused with a line saying why.
+- **Install from:**
+  - a release, by its exact tag, checked against `SHA256SUMS`/`SHA256SUMS-games`, cached by tag;
+  - the user's own build (`rockbox.zip`, or a folder with one: he builds RockWheel from his own fork, including a feature that won't go upstream and will later need controls in this app).
+- **The copy, exactly as RockWheel's app** (`core/src/install.rs`), with its names so either can finish the other's:
+  - the zip checked first;
+  - the room checked (bytes − replaced bytes + the largest replaced file + 40 MB);
+  - another Rockbox moved aside to `.rockbox-old-<date>`;
+  - the mark `.rockbox/.install-incomplete`;
+  - each file as `.rw-new`, then renamed, in this order: the rest, `rockbox-info.txt`, `rockbox.ipod`, the games;
+  - every file read back past the cache (O_DIRECT) and compared by CRC32 and size: rewritten once, then an error;
+  - finally the mark removed, `.rw-new`/`._*` swept, the disk synced.
+- **The disk** (first install and uninstall only; an update is files only, no password): the volume unmounted, then the whole disk opened read-write and exclusive, after the OS's own password dialog. On Linux that's UDisks `Block.OpenDevice`. On Windows the connector needs an elevated helper (UAC) for `\\.\PhysicalDriveN`, the way RockWheel's own Windows app does it.
+  - **Checks:** a Windows-formatted iPod Video, Apple's firmware 1.3+ (osos version low byte ≥ 0x12), osos the first image, and a bootloader in the known table (Rockbox's v4.0 for the Video, by SHA-256).
+  - **Order:** the firmware partition backed up to the computer and checked; the disk read again just before writing; ipodpatcher's own `add_bootloader`/`delete_bootloader` (vendored unchanged); the bootloader read back; the backup written back if it doesn't match.
+- **In the server edition** the connector does all of the iPod-side work above, because it has the iPod. The server holds the release cache and the user's uploaded builds, and the web app shows the card and the dialog. Keep the same events: `phase`, `password`, `progress`, `result`, `error`.
 
 ---
 
