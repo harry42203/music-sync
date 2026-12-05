@@ -1,0 +1,16 @@
+ipodpatcher's sources, copied unchanged from RockWheel (https://github.com/ssarkisy/RockWheel),
+tag v2.2.1 (commit f6cc432feaf107fe31c22ba9bda27aa5aa78fb17), utils/ipodpatcher/.
+RockWheel's ipodpatcher is Rockbox's, with RockWheel's changes (GPL-2.0-or-later).
+main.c and ipodio-posix.c only build ipodpatcher's own tool, for the tests.
+To update: copy the same files from a newer tag and replace the list below.
+
+5a589eb985248d80ce9a4eaf2d763f2c82f2ff2355bf58d82c379b25a13b104e  arc4.c
+8868c84934d635b3514a4fb8fff6625da6469bcb2dbc72454181ab8135ac2d05  arc4.h
+6685167b2052353ddc9cfd2b0fd9536b2da792ccfafbd0e79356be3331a929d7  fat32format.c
+1b13261c6124d82f73e9ed22c606496fd73464c79f26e317d82a7927db5fe251  ipodio-posix.c
+aa126b3dae45e17f72d1b65c1634ce13309f5b5c91218706d9db66bd93ed6dfb  ipodio.h
+a1aee719ba96a828e0f0a7739b52c49598e6867d76681a037d7f5132b79f703f  ipodpatcher.c
+1c6986c35550d753afda1059cc7e7be7f7a0e86c2a5ff0425c4dc0c80829d5b8  ipodpatcher.h
+99b7cfe8d006481498a96b01256d94d7754508f1b93136fb23962985154d8596  ipodpatcher_aupd.c
+bc33007848a67d6af2c95d797f6efefea44d287e525a22d7a2176fba0c5565bd  main.c
+e59860ea47b0aa18f2c0327895d2ca6d35707c8d652b72138fa632876365b4e6  parttypes.h
