@@ -15,6 +15,7 @@ The music library itself is only ever read.
 | `music-sync.cfg` | The computer's settings: `[source]` (type, folder, NAS host/share/user/folder), `[sync]` (jobs, auto_sync, new_music_hours), `[app]` (set_up, close_to_tray, start_at_login), and one `[player <id>]` section per known player (name, uuid, label, size, ipod, last_seen) | Plain text with comments; written whole each time. A damaged one is kept as `music-sync.cfg.damaged` and the app starts fresh |
 | `jellyfin.cfg` | `[jellyfin]`: local address, remote address, user, API key | **Mode 600** (only you can read it) |
 | `nas.cfg` | `[nas]`: the NAS password | **Mode 600** |
+| `harmonie.cfg` | `[harmonie]`: local address, remote address, API key | **Mode 600** |
 | `skip-all.txt` | The all-players skip list | Also copied onto each player; the newer copy wins |
 | `podcasts-played.json` | Podcast episodes played anywhere | Also copied onto each player |
 | `skip-suggestions-dismissed.txt` | Suggestions marked "Not a problem" | |
@@ -35,6 +36,8 @@ The music library itself is only ever read.
 | `stage/<player id>/` | Conversions in progress (emptied as albums are written) |
 | `from-nas/<pid>/` | Library files fetched from the NAS for converting (deleted after) |
 | `podcasts/<pid>/` | Episodes downloaded during a sync (each deleted once written) |
+| `sounds.sqlite` | The copy of harmonie's analysis: each song's library path, artist, album, title, styles, tempo and danceability, and its 200 most alike songs with how alike. Rebuilt from harmonie if deleted |
+| `personal-mixes.json` | The week the Personal Mixes were made and their Jellyfin playlists' ids |
 
 ### Kept for good: `~/.local/share/music-sync/`
 
@@ -45,7 +48,7 @@ The music library itself is only ever read.
 ### Exported settings: `*.musicsync-settings`
 
 One file (mode 600) holding:
-- the cfg, `jellyfin.cfg` and `nas.cfg`;
+- the cfg, `jellyfin.cfg`, `nas.cfg` and `harmonie.cfg`;
 - the all-players skip list, `podcasts-played.json` and the dismissed suggestions;
 - the last-sync and library records;
 - the caches `new-music-told.json`, `no-art.json`, `m4a-codecs.json` and `overview.json`.
@@ -90,7 +93,8 @@ Written by libgpod; Music Sync never edits them by hand.
 | `iPod_Control/iTunes/OTGPlaylistInfo` | On-The-Go playlists |
 | `iPod_Control/Artwork/ArtworkDB`, `F1060_1.ithmb`… | Cover art for Apple's menus |
 | `iPod_Control/Device/SysInfo` | `ModelNumStr: xC297` and `FirewireGuid: 0x000A27…`, written by Music Sync for libgpod when the iPod doesn't record them itself |
-| `.rockbox/` | Rockbox or RockWheel. Music Sync only reads `rockbox-info.txt`, and reads then empties `playback.log` (plain Rockbox only) |
+| `.rockbox/` | Rockbox or RockWheel. Music Sync reads `rockbox-info.txt`, reads then empties `playback.log` (plain Rockbox only), and writes `instant_mix.dat` (RockWheel, harmonie set up) |
+| `.rockbox/instant_mix.dat` | RockWheel's Instant Mix file, version 2: for each song harmonie analysed, its path on the iPod, the 60 songs most like it, its three likeliest styles, tempo and danceability, and the styles' names. Its layout is in `instantmix.py`. Written whole, by renaming, and only when it changes |
 | `Playlists/*.m3u8` | Copies of the playlists for plain Rockbox |
 
 ---

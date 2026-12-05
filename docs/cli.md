@@ -100,6 +100,19 @@ music-sync jellyfin --local http://NAS:8096 --user JELLYFIN_USER
 music-sync jellyfin --test
 ```
 
+### `music-sync harmonie [--local URL] [--remote URL] [--test] [--forget]`
+Sets up harmonie (asks for its API key; Enter if it has none), tests it, or forgets it. With nothing, says where it is.
+- `--local`: its address on the home network.
+- `--remote`: its address from anywhere.
+
+```fish
+music-sync harmonie --local http://NAS:30020
+music-sync harmonie --test
+```
+
+### `music-sync mixes [--now]`
+Says which Personal Mixes this week has. `--now` brings the copy of harmonie's analysis up to date (for up to ten minutes) and makes a new set in Jellyfin at once. Needs Jellyfin and harmonie set up.
+
 ---
 
 ## Skip lists

@@ -11,6 +11,12 @@ Changes designed after 0.5.9 and listed in [docs/server-brief.md §11.22](docs/s
 - "This is an iPod" instead of "This is an iPod (Apple's firmware)", Player settings showing "Rockbox/RockWheel is on it", and presets renamed "iPod classic", "iPod Video, MP3 only" and "iPod (other models)" (Rockbox and RockWheel were always found at each sync; the wording suggested otherwise).
 - Keeping the computer awake during a sync.
 
+## Next version (branch `mixes`, not released yet)
+
+- **harmonie:** set it up in Settings or with `music-sync harmonie`. Each sync asks it to scan for new music and keeps a copy of its analysis on the computer (`sounds.sqlite`), brought up to date bit by bit while the music is copied.
+- **Instant Mix for RockWheel:** iPods running RockWheel get `.rockbox/instant_mix.dat` at each sync, version 2, with each song's styles, tempo and danceability, for RockWheel's genre-aware Instant Mix and Daily Mixes. With harmonie unreachable, the file is written from the copy on the computer.
+- **Personal Mixes:** with Jellyfin and harmonie set up, a Jellyfin playlist each week for each style you play most ("Personal Mix: Shoegaze"); `music-sync mixes --now` makes them at once.
+
 ## 0.5.9 (2026-11-19)
 
 An iPod sync whose drive drops out near the end is handled: tracks written but gone from the iPod by the end are left out of Apple's database (and written again next time) instead of the database not being saved at all, and when the iPod's drive has gone altogether the log says so in plain words rather than with an error report.

@@ -47,6 +47,12 @@ The library is expected as `Artist/Album/NN - Title.ext` (a year in the album fo
 
 With Jellyfin set up you get its playlists and favourites on your players, plays and favourites both ways, Sound Check from its loudness scan (turn on its *Audio Normalization* scheduled task), and better suggestions (its titles, years and lengths). Without it, everything else still works.
 
+### harmonie (optional)
+
+**Settings → harmonie:** the address of your [harmonie](https://github.com/mxschll/harmonie) server, which analyses how your music sounds: a **local address** and/or a **remote address** (harmonie's port is 30020 on TrueNAS), and its **API key** if you gave it one. **Test** says which address answered and how many songs it has analysed; a sync uses what's saved, so remember **Save harmonie**. **Forget harmonie** removes it.
+
+With harmonie set up you get **Instant Mix** and **Daily Mixes** on iPods running RockWheel, and **Personal Mixes** in Jellyfin. See [harmonie: Instant Mix and mixes](#harmonie-instant-mix-and-mixes).
+
 ---
 
 ## Players and presets
@@ -328,6 +334,23 @@ Each list can be opened in full. **Sync Now** starts the sync from there. You ca
   - Turning on **Settings → General Settings → Database → Auto Update** in Rockbox makes that automatic.
 - **RockWheel** (a Rockbox build for the iPod video that plays from Apple's database) is recognised too, and shown on the player's page. It records plays and ratings in Apple's own files, so Music Sync doesn't read its log (that would count plays twice), doesn't write Rockbox playlist copies (it shows Apple's), and doesn't ask you to update a database (it updates itself). See [rockwheel-tracking.md](rockwheel-tracking.md).
 - In Rockbox, browse with **Database:** the Files view shows Apple's scrambled file names. The [Rockbox setup checklist](notes/ipod-rockbox-setup-checklist.md) has the recommended settings.
+
+---
+
+## harmonie: Instant Mix and mixes
+
+harmonie analyses each song: its styles (Discogs' 400, such as "Rock---Shoegaze"), tempo, danceability, and which songs sound most like it. Music Sync keeps a copy of that on this computer, so a sync never waits for harmonie and still works when it can't be reached.
+
+**At every sync,** while the music is copied:
+- harmonie is asked to scan for new music, so what you've added since is analysed by the next sync, without you remembering to start a scan.
+- The copy is brought up to date: every song's styles at once, then which songs sound alike, one song at a time, for up to 15 minutes. Whatever's left comes at the next syncs. The first time, with a large library, that takes a few syncs; until then the songs not yet asked about aren't in Instant Mix.
+- At the end, the sync waits up to a minute more for it if it's still going.
+
+**On iPods running RockWheel,** the sync writes `.rockbox/instant_mix.dat`: for each song on the iPod that harmonie analysed, the 60 songs on the iPod most like it, and its styles. RockWheel's **Instant Mix** plays from it, and RockWheel makes its **Daily Mixes** from it on the iPod each day. The file is written only when it changes. When harmonie can't be reached it's written from the copy on this computer; if harmonie isn't set up, or nothing of the library is known yet, the file is left as it was.
+
+**Personal Mixes** (Jellyfin set up too): once a week, at the first sync from Monday on, Music Sync makes one Jellyfin playlist for each style you play most, up to six, such as "Personal Mix: Shoegaze". Your listening is your plays and favourites in Jellyfin, where your iPods' plays go too; a play counts half after 120 days, and a favourite counts as four plays. A style needs 6% of that listening. Each mix has up to 50 songs: about 40% you've played in that style, the rest songs of the style that sound like them and you haven't played. The playlists keep their names week to week, so a player syncing Jellyfin's playlists gets the new songs in the same playlist. A style you've stopped playing loses its playlist. `music-sync mixes --now` makes a new set straight away.
+
+If you also run the jellyfin-harmonie plugin, turn off its own Personal Mix task, or you'll have two sets.
 
 ---
 

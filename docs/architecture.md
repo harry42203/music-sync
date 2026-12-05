@@ -47,6 +47,10 @@ How Music Sync is put together, for working on it. The design history (why each 
 | `genres.py` | One genre per track on the iPod |
 | `backups.py` | iPod database back-ups and restore |
 | `ipodcheck.py` | Check iPod (read only), including the ArtworkDB and `.ithmb` parsing |
+| `harmonie.py` | harmonie's API: connect (local, then remote), every track's details, a track's alike tracks, starting a scan, `test` |
+| `sounds.py` | The copy of harmonie's analysis on this computer (`sounds.sqlite`): `refresh` brings it up to date within a time limit, new tracks first, then the lists fetched before the library last changed |
+| `instantmix.py` | RockWheel's Instant Mix file: `build` (the layout), `songs_for` (the iPod's songs matched to harmonie's by library path), the `Updater` thread a sync runs, `settle`, `write` |
+| `mixes.py` | Personal Mixes: `make` (the styles and songs, from the copy and Jellyfin's plays), `update` (the weekly Jellyfin playlists) |
 | `jellyfin.py` | Jellyfin's API: connect (local, then remote), playlists, favourites, plays, NormalizationGain, `map_path` |
 | `library.py` | The library: `Folder` and `Share` (SMB via smbprotocol, one request per server at a time), `walk_library`, `head` |
 | `devices.py` | Finding players among the drives; `ready` (mounting a known one) |
@@ -61,7 +65,7 @@ How Music Sync is put together, for working on it. The design history (why each 
 
 ## How a sync runs
 
-1. **Start** (`run.py`): take the player's lock, load its profile, connect to the library and, if set up, Jellyfin. Emit `phase: scanning`.
+1. **Start** (`run.py`): take the player's lock, load its profile, connect to the library and, if set up, Jellyfin. If harmonie is set up, start `instantmix.Updater` in the background: it asks harmonie to scan and brings `sounds.sqlite` up to date while the rest of the sync runs. Emit `phase: scanning`.
 2. **Plan** (`engine.prepare`):
    - iPods first: open Apple's database, settle any `pending` note from a cut-off sync, and back up the database and records to the computer (`backups.py`).
    - Walk the library. For each track, apply the skip lists, the scope (playlists, whole albums, kept tracks), and `choose_action`.
@@ -77,7 +81,8 @@ How Music Sync is put together, for working on it. The design history (why each 
    - Progress events throughout.
 5. **Finish:**
    - Plain players: playlists, plays, the `files.txt` manifest and the last-sync record.
-   - iPods (`ipodsync.finish`): add the written tracks, take off removed ones, playlists, smart playlists, gapless, lyrics, Sound Check, genres, plays, then save the database (libgpod writes the iTunesDB, artwork and SysInfo), then the records, then send plays to Jellyfin.
+   - iPods (`ipodsync.finish`): add the written tracks, take off removed ones, playlists, smart playlists, gapless, lyrics, Sound Check, genres, plays, then save the database (libgpod writes the iTunesDB, artwork and SysInfo), then the records, then send plays to Jellyfin. With RockWheel, `instantmix.write` settles the updater (up to a minute more) and writes the Instant Mix file.
+   - Then, with Jellyfin and harmonie set up, the Personal Mixes if this week's aren't made yet (`mixes.update`). A failure there is a note, never a failed sync.
    - Emit `summary`.
 6. **Eject**, if asked.
 

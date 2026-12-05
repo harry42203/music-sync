@@ -36,6 +36,11 @@ The music comes from **a folder or a NAS share** (read only, over SMB, by the ap
 - Plays and favourites go both ways (Apple's play counts and ratings, Rockbox's play log and Favourites playlist), without ever counting a play twice.
 - Works without Jellyfin too: plays are kept on the player and sent when Jellyfin is set up.
 
+**harmonie: Instant Mix and Personal Mixes** (optional)
+- At each sync, asks [harmonie](https://github.com/mxschll/harmonie) to scan for new music and keeps a copy of its analysis on the computer, so syncs never wait for it.
+- Writes RockWheel's **Instant Mix** file to iPods running [RockWheel](https://github.com/ssarkisy/RockWheel), with each song's styles, for mixes that keep to a genre and **Daily Mixes** made on the iPod.
+- Makes weekly **Personal Mixes** in Jellyfin, one per style you play most.
+
 **iPods**
 - Apple's layout and database through libgpod, signed with the iPod's FireWire ID where Apple's firmware needs it (iPod classic, nano 3G/4G).
 - Cover art in Apple's menus; **gapless playback**; **lyrics** on Now Playing (from `.lrc` files, with a New Lyrics playlist); **Sound Check** from ReplayGain tags or Jellyfin's loudness scan.
@@ -91,6 +96,7 @@ The details, including updating, development set-up and making a release, are in
 
 1. **Settings → Music source:** a folder, or a NAS share (server, share, user and password; **Test**, then **Save**). The music is only ever read.
 2. **Settings → Jellyfin (optional):** a local and/or a remote address, user and API key, then **Test**.
+   **Settings → harmonie (optional):** its address and API key, then **Test**, for Instant Mix and the mixes.
 3. **Add Player:** plug the player in, choose its drive, pick a preset (e.g. *iPod classic*, *Snowsky Echo Nano*), and name it. Then check its settings. For an iPod classic, enter its model number (Settings → About on the iPod, e.g. MC297).
 4. **Preview,** then **Sync.** From then on it syncs whenever it's plugged in, unless you change that.
 
