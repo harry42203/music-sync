@@ -60,6 +60,7 @@ static void print_info(struct ipod_t* ipod, int known)
     printf("\"ramsize\": %d, ", ipod->ramsize);
     printf("\"osos_version\": %u, ", (unsigned)osos->vers);
     printf("\"nimages\": %d, ", ipod->nimages);
+    printf("\"osos_index\": %d, ", ipod->ososimage);
     printf("\"fw_start\": %lld, ", (long long)ipod->start);
     printf("\"fw_size\": %lld, ", (long long)ipod->pinfo[0].size * ipod->sector_size);
     printf("\"has_bootloader\": %s, ", has ? "true" : "false");

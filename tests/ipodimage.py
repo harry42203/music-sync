@@ -40,7 +40,7 @@ def _entry(kind, devoffset, length, vers=0, entry_offset=0):
                                          0x10000000, 0)[:4 * 8])
 
 
-def make(path, *, macpod=False, vers=VIDEO << 8 | 0x12, seed=1):
+def make(path, *, macpod=False, vers=VIDEO << 8 | 0x12, seed=1, osos_first=True):
     """Write an image to path. vers is the osos image's version: VIDEO << 8
     with Apple's 1.3 in the low byte (0x12) by default."""
     rnd = random.Random(seed)
@@ -69,8 +69,8 @@ def make(path, *, macpod=False, vers=VIDEO << 8 | 0x12, seed=1):
     osos_at = 0x8000
     rsrc_at = osos_at + OSOS_LEN            # packed tight, as Apple writes them: adding a
     aupd_at = rsrc_at + RSRC_LEN            # bootloader has to move the images after osos
-    directory = (_entry(b"soso", osos_at, OSOS_LEN, vers) + _entry(b"crsr", rsrc_at, RSRC_LEN)
-                 + _entry(b"dpua", aupd_at, AUPD_LEN))
+    osos, rsrc = _entry(b"soso", osos_at, OSOS_LEN, vers), _entry(b"crsr", rsrc_at, RSRC_LEN)
+    directory = (osos + rsrc if osos_first else rsrc + osos) + _entry(b"dpua", aupd_at, AUPD_LEN)
     d = fw + DIR_FIELD + 0x200
     img[d:d + len(directory)] = directory
     for at, length in ((osos_at, OSOS_LEN), (rsrc_at, RSRC_LEN), (aupd_at, AUPD_LEN)):

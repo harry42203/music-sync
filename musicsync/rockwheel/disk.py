@@ -209,7 +209,8 @@ def _safe(serial):
 
 
 def _same_disk(a, b):
-    keys = ("sector_size", "fw_start", "fw_size", "osos_version", "has_bootloader", "nimages", "macpod")
+    keys = ("sector_size", "fw_start", "fw_size", "osos_version", "osos_index", "has_bootloader", "nimages",
+            "macpod")
     return all(a.get(k) == b.get(k) for k in keys)
 
 
@@ -224,6 +225,10 @@ def check_for_install(info):
         what = info.get("modelstr") or "not an iPod Video"
         raise RockWheelError("not-video", f"This iPod is {what}: Music Sync installs RockWheel on the iPod Video "
                                           "(5th and 5.5th generation) only. Nothing was changed.")
+    if info.get("osos_index") != 0:
+        raise RockWheelError("unusual", "This iPod's firmware partition isn't laid out as ipodpatcher expects "
+                                        "(Apple's firmware isn't its first image), so nothing is written to it. "
+                                        "Restore it in iTunes, then install. Nothing was changed.")
     if info["osos_version"] & 0xFF < NEEDED_FIRMWARE:
         raise RockWheelError("old-firmware", "This iPod has Apple's firmware older than 1.3. Restore it in "
                                              "iTunes (which puts 1.3 on it), then install. Nothing was changed.")

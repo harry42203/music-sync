@@ -67,6 +67,7 @@ def test_bootloader_there_already_kept(tmp_path, helper, boot):
     ({"macpod": True}, "macpod"),
     ({"vers": ipodimage.VIDEO << 8 | 0x11}, "old-firmware"),
     ({"vers": 0xC0 << 8 | 0x12}, "not-video"),          # a nano (1st gen)
+    ({"osos_first": False}, "unusual"),                  # Apple's firmware not the first image
 ])
 def test_refused_unchanged(tmp_path, helper, boot, kwargs, code):
     img = ipodimage.make(tmp_path / "a.img", **kwargs)
