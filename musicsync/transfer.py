@@ -18,9 +18,10 @@ VERSION = 1
 SUFFIX = ".musicsync-settings"
 
 # What goes in the file, relative to the config / cache folders
-CONFIG_FILES = (settings_mod.CFG_FILE, settings_mod.JELLYFIN_FILE, settings_mod.NAS_FILE, skiplist.ALL_FILE,
+CONFIG_FILES = (settings_mod.CFG_FILE, settings_mod.JELLYFIN_FILE, settings_mod.NAS_FILE, settings_mod.HARMONIE_FILE,
+                skiplist.ALL_FILE,
                 "podcasts-played.json", "skip-suggestions-dismissed.txt")
-PRIVATE = {settings_mod.JELLYFIN_FILE, settings_mod.NAS_FILE}
+PRIVATE = {settings_mod.JELLYFIN_FILE, settings_mod.NAS_FILE, settings_mod.HARMONIE_FILE}
 CACHE_FILES = ("new-music-told.json", "no-art.json", "m4a-codecs.json", "overview.json")
 CACHE_FOLDERS = ("last-sync", "library")   # one <player id>.json each
 _NAME = re.compile(r"^[A-Za-z0-9._-]+\.json$")
@@ -118,6 +119,8 @@ def summary(doc):
         parts.append("NAS password")
     if settings_mod.JELLYFIN_FILE in doc["config"]:
         parts.append("Jellyfin")
+    if settings_mod.HARMONIE_FILE in doc["config"]:
+        parts.append("harmonie")
     n = len(s.players)
     parts.append(f"{n} player{'' if n == 1 else 's'}")
     return ", ".join(parts)

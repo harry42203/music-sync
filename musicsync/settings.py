@@ -18,6 +18,7 @@ from . import paths, system
 CFG_FILE = "music-sync.cfg"
 JELLYFIN_FILE = "jellyfin.cfg"   # private: address, user and API key together
 NAS_FILE = "nas.cfg"             # private: the NAS password
+HARMONIE_FILE = "harmonie.cfg"   # private: harmonie's addresses and API key
 
 
 @dataclasses.dataclass
@@ -269,6 +270,54 @@ def set_jellyfin(local_url, remote_url, user, api_key):
             f"user = {user}\n"
             f"api_key = {api_key}\n")
     system.write_atomic(_jellyfin_path(), text.encode("utf-8"), private=True)
+
+
+# ------------------------------------------------------------------ harmonie (private)
+
+def _harmonie_path():
+    return os.path.join(paths.config_dir(), HARMONIE_FILE)
+
+
+def _harmonie_values():
+    get = _private(_harmonie_path(), "harmonie")
+    return tuple(get(key).strip() for key in ("local_url", "remote_url", "api_key"))
+
+
+def harmonie():
+    """harmonie's connection if it's set up, else None: {"urls": [local
+    address, remote address] (whichever are set, local first), "api_key"
+    ("" if harmonie has none)}."""
+    local, remote, key = _harmonie_values()
+    urls = [u for u in (local, remote) if u]
+    return {"urls": urls, "api_key": key} if urls else None
+
+
+def harmonie_fields():
+    """What's saved, for the settings form: (local, remote, has a key)."""
+    local, remote, key = _harmonie_values()
+    return local, remote, bool(key)
+
+
+def set_harmonie(local_url, remote_url, api_key):
+    """Save harmonie's connection: a local and/or a remote address, and its
+    API key if it has one. No address forgets it."""
+    values = [(v or "").strip() for v in (local_url, remote_url, api_key)]
+    if not (values[0] or values[1]):
+        try:
+            os.remove(_harmonie_path())
+        except FileNotFoundError:
+            pass
+        return
+    for v in values:
+        _value(v)
+    local_url, remote_url, api_key = values
+    text = ("# harmonie connection for Music Sync. Readable only by you; keep it private.\n"
+            "# The local address is tried first, then the remote one.\n"
+            "[harmonie]\n"
+            f"local_url = {local_url}\n"
+            f"remote_url = {remote_url}\n"
+            f"api_key = {api_key}\n")
+    system.write_atomic(_harmonie_path(), text.encode("utf-8"), private=True)
 
 
 # ------------------------------------------------------------------ the NAS password (private)
