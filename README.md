@@ -38,7 +38,7 @@ The music comes from **a folder or a NAS share** (read only, over SMB, by the ap
 
 **harmonie: Instant Mix and Personal Mixes** (optional)
 - At each sync, asks [harmonie](https://github.com/mxschll/harmonie) to scan for new music and keeps a copy of its analysis on the computer, so syncs never wait for it.
-- Writes RockWheel's **Instant Mix** file to iPods running [RockWheel](https://github.com/ssarkisy/RockWheel), with each song's styles, for mixes that keep to a genre and **Daily Mixes** made on the iPod.
+- Writes RockWheel's **Instant Mix** file to iPods running a [RockWheel](https://github.com/ssarkisy/RockWheel) build with Instant Mix, with each song's styles, for mixes that keep to a genre and **Daily Mixes** made on the iPod.
 - Makes weekly **Personal Mixes** in Jellyfin, one per style you play most.
 
 **iPods**
