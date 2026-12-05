@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import QtQuick
 import QtQuick.Controls as QQC2
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
 import org.kde.kirigamiaddons.formcard as FormCard
@@ -17,7 +18,41 @@ FormCard.FormCardPage {
     // Check iPod or a restore running (they and a sync don't run together)
     property bool checking: false
     property bool restoring: false
-    readonly property bool ipodBusy: checking || restoring
+    readonly property bool ipodBusy: checking || restoring || rwBusy
+    // RockWheel: what's on the iPod (from backend.rockwheelStatus), and a job running
+    property var rw: null
+    property bool rwBusy: false
+    readonly property string rwMount: player !== null && player.ipod && player.mounted ? player.mountpoint : ""
+    readonly property bool rwShown: rwMount !== "" && rw !== null
+                                    && (rw.error !== undefined || rw.supported || rw.state === "rockwheel")
+    onRwMountChanged: if (rwMount !== "" && !rwBusy) backend.rockwheelStatus(playerId)
+    Component.onCompleted: if (rwMount !== "") backend.rockwheelStatus(playerId)
+
+    function rwTitle() {
+        if (!rw) return ""
+        if (rw.error !== undefined) return "Couldn't read what's on the iPod"
+        if (rw.state === "rockwheel") return "RockWheel " + (rw.version || "") + " is on it"
+        if (rw.state === "rockbox") return "Rockbox is on it"
+        return "Apple's firmware is on it"
+    }
+    function rwDetail() {
+        if (!rw) return ""
+        if (rw.error !== undefined) return rw.error
+        if (!rw.supported) return rw.why
+        const latest = rw.latest ? "The latest release is " + rw.latest + "." : "RockWheel's latest release couldn't be checked (offline?)."
+        if (rw.state === "rockwheel")
+            return rw.newer ? "RockWheel " + rw.latest + " is out."
+                 : rw.custom ? "Your own build. " + latest
+                 : rw.latest ? "The latest release." : latest
+        if (rw.state === "rockbox")
+            return "RockWheel can replace it, keeping Rockbox's folder aside as .rockbox-old-<date>. " + latest
+        return "RockWheel can go on it. A first install also writes its bootloader: the system asks for your password. " + latest
+    }
+    function rwStart(props) {
+        page.rwBusy = true
+        rwDialog.begin(Object.assign({ playerId: page.playerId, url: "", tag: "", canStop: true,
+                                       needsPassword: page.rw.state !== "rockwheel" }, props))
+    }
 
     objectName: "PlayerPage"
     title: player ? player.name : "Player"
@@ -289,6 +324,100 @@ FormCard.FormCardPage {
         }
     }
 
+    FormCard.FormHeader {
+        visible: page.rwShown
+        title: "RockWheel"
+    }
+    FormCard.FormCard {
+        visible: page.rwShown
+        FormCard.FormTextDelegate {
+            icon.name: page.rw && page.rw.error !== undefined ? "data-warning" : "dialog-information"
+            text: page.rwTitle()
+            description: page.rwDetail()
+        }
+        FormCard.FormDelegateSeparator { visible: finishItem.visible }
+        FormCard.FormButtonDelegate {
+            id: finishItem
+            visible: page.rw !== null && !!page.rw.unfinished && page.rw.supported
+            icon.name: "data-warning"
+            text: page.rw && page.rw.unfinished ? "Finish Installing RockWheel " + page.rw.unfinished.to : ""
+            description: page.rw && page.rw.unfinished && page.rw.unfinished.tag
+                         ? "It was cut off before it finished: this copies the rest and checks it"
+                         : "It was cut off before it finished: choose the same build again to finish it"
+            enabled: page.player !== null && page.player.connected && !page.running && !page.ipodBusy
+            onClicked: {
+                if (page.rw.unfinished.tag)
+                    page.rwStart({ action: "install", tag: page.rw.unfinished.tag,
+                                   heading: "Finish Installing RockWheel " + page.rw.unfinished.to,
+                                   intro: "This copies the rest of RockWheel " + page.rw.unfinished.to + " to the iPod, checks every file, then ejects it." })
+                else
+                    buildDialog.open()
+            }
+        }
+        FormCard.FormDelegateSeparator { visible: latestItem.visible }
+        FormCard.FormButtonDelegate {
+            id: latestItem
+            visible: page.rw !== null && page.rw.supported && !!page.rw.latest
+            icon.name: page.rw && page.rw.state === "rockwheel" && !page.rw.newer ? "edit-redo" : "update-none"
+            text: !page.rw || !page.rw.latest ? ""
+                  : page.rw.state !== "rockwheel" ? "Install RockWheel " + page.rw.latest
+                  : page.rw.newer || page.rw.custom ? (page.rw.custom ? "Install RockWheel " : "Update to RockWheel ") + page.rw.latest
+                  : "Reinstall RockWheel " + page.rw.latest
+            description: page.rw && page.rw.state === "rockwheel" && !page.rw.newer && !page.rw.custom
+                         ? "Copy it again and check every file (puts right a damaged one)"
+                         : "From RockWheel's releases on GitHub, checked against the release's checksums"
+            enabled: page.player !== null && page.player.connected && !page.running && !page.ipodBusy
+            onClicked: page.rwStart({ action: "install", tag: page.rw.latest_tag || "", heading: latestItem.text,
+                                      intro: (page.rw.state === "rockwheel"
+                                              ? "This copies RockWheel " + page.rw.latest + " over the one on the iPod. Its settings, themes and library stay."
+                                              : page.rw.state === "rockbox"
+                                                ? "This puts RockWheel " + page.rw.latest + " on the iPod in place of Rockbox, whose folder is kept as .rockbox-old-<date>."
+                                                : "This puts RockWheel " + page.rw.latest + " on the iPod. Apple's firmware stays: hold Menu while it starts to use it.")
+                                             + " Every file is checked once it's copied, then the iPod is ejected." })
+        }
+        FormCard.FormDelegateSeparator { visible: page.rw !== null && page.rw.supported }
+        FormCard.FormButtonDelegate {
+            visible: page.rw !== null && page.rw.supported
+            icon.name: "document-open"
+            text: "Install from a File…"
+            description: "Your own build of RockWheel: its rockbox.zip"
+            enabled: page.player !== null && page.player.connected && !page.running && !page.ipodBusy
+            onClicked: buildDialog.open()
+        }
+        FormCard.FormDelegateSeparator { visible: uninstallItem.visible }
+        FormCard.FormButtonDelegate {
+            id: uninstallItem
+            visible: page.rw !== null && page.rw.supported && page.rw.state !== "apple"
+            icon.name: "edit-delete-remove"
+            text: page.rw && page.rw.state === "rockbox" ? "Uninstall Rockbox…" : "Uninstall RockWheel…"
+            description: "Take its bootloader off, so the iPod starts Apple's firmware"
+            enabled: page.player !== null && page.player.connected && !page.running && !page.ipodBusy
+            onClicked: page.rwStart({ action: "uninstall", canStop: false, needsPassword: true, heading: uninstallItem.text.replace("…", ""),
+                                      intro: "This takes the bootloader off, so the iPod starts Apple's firmware. Your music stays. Then the iPod is ejected." })
+        }
+    }
+
+    FileDialog {
+        id: buildDialog
+        title: "Choose Your RockWheel Build"
+        fileMode: FileDialog.OpenFile
+        nameFilters: ["RockWheel builds (*.zip)"]
+        onAccepted: page.rwStart({ action: "install", url: selectedFile.toString(),
+                                   heading: "Install Your RockWheel Build",
+                                   intro: "This puts your build (" + decodeURIComponent(selectedFile.toString().replace(/^.*\//, ""))
+                                          + ") on the iPod, once it's checked as a RockWheel build for the iPod Video."
+                                          + (page.rw.state === "rockwheel" ? " Its settings, themes and library stay." : "")
+                                          + " Every file is checked once it's copied, then the iPod is ejected." })
+    }
+
+    RockWheelDialog {
+        id: rwDialog
+        onClosed: {
+            page.rwBusy = false
+            if (page.rwMount !== "") backend.rockwheelStatus(page.playerId)
+        }
+    }
+
     Kirigami.PromptDialog {
         id: artDialog
         title: "Redo the cover art?"
@@ -319,6 +448,9 @@ FormCard.FormCardPage {
                 page.checking = false
                 checkDialog.report = result
             }
+        }
+        function onRockwheelStatusReady(pid, st) {
+            if (pid === page.playerId) page.rw = st
         }
         function onIpodRestored(pid, ok, message) {
             if (pid === page.playerId) {

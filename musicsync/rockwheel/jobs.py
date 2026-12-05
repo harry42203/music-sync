@@ -75,7 +75,7 @@ def status(mount, *, usb_product=None, latest=None):
     - state: "rockwheel", "rockbox" (another Rockbox) or "apple" (no .rockbox);
     - version: RockWheel's or Rockbox's; custom: not a release version (one's own build);
     - target, supported, why (why not, when not);
-    - unfinished: {"to", "from"} when an install didn't finish;
+    - unfinished: {"to", "from", "tag"} when an install didn't finish;
     - latest: the latest release's version (when known), latest_tag;
     - newer: a newer release than RockWheel's version on it."""
     raw = None
@@ -95,7 +95,7 @@ def status(mount, *, usb_product=None, latest=None):
     target = info["target"] if state != "apple" else (TARGET if usb_product == USB_PRODUCT else "")
     ver = (rw if rw and rw != "?" else info["version"]) or None
     mark = installer.read_mark(mount)
-    unfinished = {"to": mark.to, "from": mark.from_} if mark and mark.applies_to(info["version"] or None) else None
+    unfinished = {"to": mark.to, "from": mark.from_, "tag": mark.tag} if mark and mark.applies_to(info["version"] or None) else None
     lat = latest.version if latest and latest.version else None
     return {
         "state": state, "version": ver, "custom": state == "rockwheel" and version.parse(ver or "") is None,

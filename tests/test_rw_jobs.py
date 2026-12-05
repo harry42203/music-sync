@@ -99,7 +99,7 @@ def test_status_states(tmp_path):
     s = jobs.status(str(root), latest=release.Release("v2.2.1"))
     assert s["custom"] and not s["newer"]
     (root / MARK).write_text("To: 2.2.1\nFrom: 9f3e2a1\nStarted: x\n")
-    assert jobs.status(str(root))["unfinished"] == {"to": "2.2.1", "from": "9f3e2a1"}
+    assert jobs.status(str(root))["unfinished"] == {"to": "2.2.1", "from": "9f3e2a1", "tag": None}
     (root / ".rockbox/rockbox-info.txt").write_text("Target: ipod6g\nVersion: 2.2.0\nFeatures: covers_inbox\n")
     assert jobs.status(str(root))["supported"] is False
 

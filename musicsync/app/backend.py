@@ -230,6 +230,9 @@ class Backend(QObject):
     ipodChecked = Signal(str, "QVariantMap")         # (player id, {"rows", "advice", "error"})
     ipodCheckProgress = Signal(str, int, int)        # (player id, pictures read, of)
     ipodRestored = Signal(str, bool, str)            # (player id, ok, message)
+    rockwheelStatusReady = Signal(str, "QVariantMap")   # (player id, what's on it, or {"error"})
+    rockwheelProgress = Signal(str, "QVariantMap")      # (player id, an event: phase, password or progress)
+    rockwheelDone = Signal(str, bool, str)              # (player id, ok, message)
 
     def __init__(self):
         super().__init__()
@@ -246,7 +249,8 @@ class Backend(QObject):
             settings_mod.save(self.s)
         self._players = []
         self._syncs = {}       # pid -> SyncProcess (running or last)
-        self._ipod_tools = set()   # iPods being checked or restored (by player id)
+        self._ipod_tools = set()   # iPods being checked, restored or given RockWheel (by player id)
+        self._rw_procs = {}        # a RockWheel job's process, by player id (to send it "stop")
         self._seen = None      # player ids connected at the last refresh
         self._skip = None      # (pid, SkipModel)
         self._skip_model = SkipRows()
@@ -606,6 +610,10 @@ class Backend(QObject):
         if sp and sp.proc.state() != QProcess.NotRunning:
             self.message.emit("information", "It's already syncing.")
             return
+        if pid in self._ipod_tools:     # (a check, a restore or RockWheel: never with a sync)
+            self.message.emit("information", "The iPod is busy (Check iPod, a restore or RockWheel): sync it "
+                                             "once that's finished.")
+            return
         self._syncs[pid] = SyncProcess(self, pid, mode, eject_after)
         self._syncs_changed()
         self.refresh()
@@ -692,15 +700,19 @@ class Backend(QObject):
 
     # ------------------------------------------------------------------ iPod: Check iPod, back-ups
 
-    def _run_tool(self, args, on_event):
+    def _run_tool(self, args, on_event, started=None):
         """`python -m musicsync ARGS --events` in a process of its own (libgpod
         stays out of the app, as in a sync), calling on_event(ev) for each of
-        its events. Returns (exit code, its last error line)."""
+        its events. started(proc), if given, gets the process, whose stdin
+        then takes "stop". Returns (exit code, its last error line)."""
         env = dict(os.environ, PYTHONUNBUFFERED="1",
                    PYTHONPATH=PACKAGE_PARENT + os.pathsep + os.environ.get("PYTHONPATH", ""))
-        proc = subprocess.Popen([sys.executable, "-m", "musicsync", *args, "--events"], stdin=subprocess.DEVNULL,
+        proc = subprocess.Popen([sys.executable, "-m", "musicsync", *args, "--events"],
+                                stdin=subprocess.PIPE if started else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
                                 **system.background_process_kwargs())
+        if started:
+            started(proc)
         for line in proc.stdout:
             try:
                 ev = json.loads(line)
@@ -784,6 +796,86 @@ class Backend(QObject):
             self.ipodRestored.emit(pid, ok, out["message"] if ok else out["error"])
             self.refresh_soon()
         _background(work)
+
+    # ------------------------------------------------------------------ RockWheel
+
+    @Slot(str)
+    def rockwheelStatus(self, pid):
+        """What's on the iPod (RockWheel, Rockbox or Apple's firmware) and the
+        latest release, reported by rockwheelStatusReady."""
+        def work():
+            out = {}
+
+            def on(ev):
+                if ev.get("event") == "result":
+                    out.update(ev.get("status") or {})
+                elif ev.get("event") == "error":
+                    out["error"] = ev.get("message", "")
+            try:
+                code, err = self._run_tool(["rockwheel", "status", pid], on)
+                if code and "error" not in out:
+                    out["error"] = err or "Couldn't read what's on the iPod."
+            except Exception as e:  # noqa: BLE001 — the page always gets an answer
+                engine.log_error("reading RockWheel's status")
+                out["error"] = f"Couldn't read what's on the iPod ({e})."
+            self.rockwheelStatusReady.emit(pid, out)
+        _background(work)
+
+    @Slot(str, str, str, str, str, bool)
+    def rockwheelRun(self, pid, action, url, tag, games, delete_files):
+        """Install (or update, or finish) RockWheel, from the latest release,
+        the release tag, or a file (url); or uninstall it. Reported by
+        rockwheelProgress and rockwheelDone."""
+        if not self._ipod_free(pid):
+            self.rockwheelDone.emit(pid, False, "The iPod is busy (syncing?): try again once it's finished.")
+            return
+        args = ["rockwheel", action, pid]
+        if action == "install":
+            if url:
+                args += ["--file", self._local(url)]
+            elif tag:
+                args += ["--tag", tag]
+            args += ["--games", games or "keep"]
+        elif delete_files:
+            args.append("--delete-files")
+        self._ipod_tools.add(pid)
+
+        def work():
+            out = {"message": "", "error": ""}
+
+            def on(ev):
+                kind = ev.get("event")
+                if kind in ("phase", "password", "progress"):
+                    self.rockwheelProgress.emit(pid, ev)
+                elif kind == "result":
+                    out["message"] = ev.get("message", "")
+                elif kind == "error":
+                    out["error"] = ev.get("message", "")
+            try:
+                code, err = self._run_tool(args, on, started=lambda proc: self._rw_procs.__setitem__(pid, proc))
+                if code and not out["error"]:
+                    out["error"] = err or "RockWheel's install didn't finish."
+            except Exception as e:  # noqa: BLE001
+                engine.log_error("RockWheel")
+                out["error"] = f"It couldn't run ({e})."
+            finally:
+                self._rw_procs.pop(pid, None)
+                self._ipod_tools.discard(pid)
+            ok = not out["error"]
+            self.rockwheelDone.emit(pid, ok, out["message"] if ok else out["error"])
+            self.refresh_soon()
+        _background(work)
+
+    @Slot(str)
+    def rockwheelStop(self, pid):
+        """Stop a RockWheel job safely (between files; a second run finishes it)."""
+        proc = self._rw_procs.get(pid)
+        if proc and proc.stdin:
+            try:
+                proc.stdin.write("stop\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------ eject
 
