@@ -38,6 +38,11 @@ FormCard.FormCardPage {
             jfResult.text = text
             jfResult.visible = true
         }
+        function onHarmonieTested(ok, text) {
+            hmResult.type = ok ? Kirigami.MessageType.Positive : Kirigami.MessageType.Error
+            hmResult.text = text
+            hmResult.visible = true
+        }
         function onNasTested(ok, text) {
             nasResult.type = ok ? Kirigami.MessageType.Positive : Kirigami.MessageType.Error
             nasResult.text = text
@@ -191,6 +196,62 @@ FormCard.FormCardPage {
         }
         Kirigami.InlineMessage {
             id: jfResult
+            Layout.fillWidth: true
+            visible: false
+        }
+    }
+
+    // ---- harmonie
+    FormCard.FormHeader { title: "harmonie (optional)" }
+    FormCard.FormCard {
+        FormCard.FormTextDelegate {
+            text: "Instant Mix and the mixes"
+            description: "harmonie analyses how your music sounds. With it, each sync to an iPod running RockWheel writes Instant Mix, and asks harmonie to analyse music added since."
+        }
+        FormCard.FormDelegateSeparator {}
+        FormCard.FormTextFieldDelegate {
+            id: hmLocal
+            label: "Local address (on your home network)"
+            placeholderText: "http://192.168.1.10:30020"
+            text: page.s.hm_local || ""
+        }
+        FormCard.FormTextFieldDelegate {
+            id: hmRemote
+            label: "Remote address (from anywhere)"
+            placeholderText: "https://harmonie.example.com"
+            text: page.s.hm_remote || ""
+        }
+        FormCard.FormTextFieldDelegate {
+            id: hmKey
+            label: "API key, if harmonie has one"
+            echoMode: TextInput.Password
+            placeholderText: page.s.hm_has_key ? "(saved: leave empty to keep it)" : "harmonie's HARMONIE_API_KEY"
+        }
+        FormCard.FormDelegateSeparator {}
+        FormCard.FormButtonDelegate {
+            icon.name: "network-connect"
+            text: "Test"
+            enabled: hmLocal.text !== "" || hmRemote.text !== ""
+            onClicked: { hmResult.visible = false; backend.testHarmonie(hmLocal.text, hmRemote.text, hmKey.text) }
+        }
+        FormCard.FormButtonDelegate {
+            icon.name: "document-save"
+            text: "Save harmonie"
+            enabled: hmLocal.text !== "" || hmRemote.text !== ""
+            onClicked: {
+                backend.saveHarmonie(hmLocal.text, hmRemote.text, hmKey.text)
+                hmKey.text = ""
+                applicationWindow().showPassiveNotification("harmonie saved")
+            }
+        }
+        FormCard.FormButtonDelegate {
+            visible: page.s.hm_local !== "" || page.s.hm_remote !== ""
+            icon.name: "edit-delete-remove"
+            text: "Forget harmonie"
+            onClicked: backend.forgetHarmonie()
+        }
+        Kirigami.InlineMessage {
+            id: hmResult
             Layout.fillWidth: true
             visible: false
         }

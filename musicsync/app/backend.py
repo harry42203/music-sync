@@ -17,7 +17,7 @@ from PySide6.QtCore import (Property, QAbstractListModel, QByteArray, QFileSyste
                             QObject, QProcess, QProcessEnvironment, QSocketNotifier, Qt, QTimer, QUrl,
                             Signal, Slot)
 
-from .. import (__version__, backups, devices, engine, gpod, jellyfin as jf, library as library_mod, media,
+from .. import (__version__, backups, devices, engine, gpod, harmonie, jellyfin as jf, library as library_mod, media,
                 paths, podcasts, profile as profiles, settings as settings_mod, skiplist, suggest, system, transfer)
 from ..run import done_around, fmt_time
 from ..runner import human
@@ -215,6 +215,7 @@ class Backend(QObject):
     _driveEvent = Signal()               # (from the thread watching the system's disk service)
     message = Signal(str, str)          # (kind: positive/warning/error/information, text)
     jellyfinTested = Signal(bool, str)
+    harmonieTested = Signal(bool, str)
     nasTested = Signal(bool, str)
     settingsMoved = Signal(bool, str)    # export / import of the settings file: (ok, message)
     ejected = Signal(str, bool, str)
@@ -898,7 +899,9 @@ class Backend(QObject):
             return self._settings_view
         local, remote, user, has_key = settings_mod.jellyfin_fields()
         d = {k: v for k, v in dataclasses.asdict(self.s).items() if k != "players"}
+        hm_local, hm_remote, hm_has_key = settings_mod.harmonie_fields()
         d.update(jf_local=local, jf_remote=remote, jf_user=user, jf_has_key=has_key,
+                 hm_local=hm_local, hm_remote=hm_remote, hm_has_key=hm_has_key,
                  source_text=self.s.source_text(), nas_has_password=bool(settings_mod.nas_password()),
                  sandboxed=system.SANDBOXED,
                  start_at_login=self._start_at_login(),
@@ -963,6 +966,31 @@ class Backend(QObject):
         def work():
             ok, msg = jf.test(cfg)
             self.jellyfinTested.emit(ok, msg)
+        _background(work)
+
+    @Slot(str, str, str)
+    def saveHarmonie(self, local, remote, key):
+        if not key:
+            cfg = settings_mod.harmonie()
+            key = cfg["api_key"] if cfg else ""
+        settings_mod.set_harmonie(local, remote, key)
+        self._settings_changed()
+
+    @Slot()
+    def forgetHarmonie(self):
+        settings_mod.set_harmonie("", "", "")
+        self._settings_changed()
+
+    @Slot(str, str, str)
+    def testHarmonie(self, local, remote, key):
+        if not key:
+            cfg = settings_mod.harmonie()
+            key = cfg["api_key"] if cfg else ""
+        cfg = {"urls": [u for u in (local.strip(), remote.strip()) if u], "api_key": key}
+
+        def work():
+            ok, msg = harmonie.test(cfg)
+            self.harmonieTested.emit(ok, msg)
         _background(work)
 
     @Slot(str)

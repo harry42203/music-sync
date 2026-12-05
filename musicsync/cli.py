@@ -17,6 +17,7 @@ terminal.
   music-sync eject PLAYER
   music-sync source --nas //HOST/SHARE[/FOLDER] --user USER | --local DIR   (asks for the NAS password)
   music-sync jellyfin [--local URL] [--remote URL] [--user USER] [--test] [--forget]
+  music-sync harmonie [--local URL] [--remote URL] [--test] [--forget]
   music-sync skip [PLAYER] [--paste FILE|-] [--all-players] [--replace]
   music-sync podcasts list|add|remove [FEED] [--player P] [--keep N] [--latest-only|--all-new]
                                                                     a player's podcasts
@@ -36,7 +37,7 @@ import threading
 import time
 import typing
 
-from . import (context, devices, engine, jellyfin as jf, library, podcasts, profile as profiles, run,
+from . import (context, devices, engine, harmonie, jellyfin as jf, library, podcasts, profile as profiles, run,
                settings as settings_mod, skiplist, system, transfer)
 from .runner import human
 
@@ -410,6 +411,33 @@ def cmd_source(s, a):
         lib.close()
 
 
+def cmd_harmonie(s, a):
+    local, remote, has_key = settings_mod.harmonie_fields()
+    if a.forget:
+        settings_mod.set_harmonie("", "", "")
+        print("Forgot harmonie.")
+        return
+    if a.local is not None or a.remote is not None:
+        local = a.local if a.local is not None else local
+        remote = a.remote if a.remote is not None else remote
+        if not (local or remote):
+            fail("harmonie needs a local or a remote address.")
+        key = getpass.getpass("harmonie API key (Enter to keep the saved one, or for none): ") if has_key \
+            else getpass.getpass("harmonie API key (Enter if it has none): ")
+        if not key and has_key:
+            key = settings_mod.harmonie()["api_key"]
+        settings_mod.set_harmonie(local, remote, key)
+        print("Saved.")
+    cfg = settings_mod.harmonie()
+    if not cfg:
+        print("harmonie isn't set up.")
+        return
+    print(f"harmonie: {' or '.join(cfg['urls'])}")
+    if a.test or a.local is not None or a.remote is not None:
+        _ok, msg = harmonie.test(cfg)
+        print(msg)
+
+
 def cmd_jellyfin(s, a):
     local, remote, user, has_key = settings_mod.jellyfin_fields()
     if a.forget:
@@ -625,6 +653,12 @@ def main(argv=None):
     x.add_argument("--test", action="store_true")
     x.add_argument("--forget", action="store_true")
     x.set_defaults(fn=cmd_jellyfin)
+    x = sub.add_parser("harmonie", help="harmonie, for Instant Mix and the mixes")
+    x.add_argument("--local", metavar="URL", help="address on the home network")
+    x.add_argument("--remote", metavar="URL", help="address from anywhere")
+    x.add_argument("--test", action="store_true")
+    x.add_argument("--forget", action="store_true")
+    x.set_defaults(fn=cmd_harmonie)
     x = sub.add_parser("skip")
     x.add_argument("player", nargs="?")
     x.add_argument("--paste", metavar="FILE", help="add the patterns from a file (- to paste them in)")
